@@ -1,5 +1,5 @@
 {
-  description = "id_vtemplate: the id_v* repository template";
+  description = "id_vedit: Hash-anchored reads and edits for agents, as an MCP server and a CLI: every edit is checked against the file as it is now";
 
   # Consumers set `inputs.nixpkgs.follows`, so this pin only matters for
   # building the repository on its own. The flake takes nothing from devenv:
@@ -23,12 +23,12 @@
     forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
   in {
     packages = forAllSystems (pkgs: rec {
-      id_vtemplate = pkgs.callPackage ./nix/package.nix {};
-      default = id_vtemplate;
+      id_vedit = pkgs.callPackage ./nix/package.nix {};
+      default = id_vedit;
     });
 
     overlays.default = final: _prev: {
-      id_vtemplate = final.callPackage ./nix/package.nix {};
+      id_vedit = final.callPackage ./nix/package.nix {};
     };
 
     # The package builds with its tests on (nix/package.nix: doCheck).
