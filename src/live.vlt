@@ -14,7 +14,8 @@ import vctx::policy::{Verdict, refusal, verdict}
 
 import crate::anchor::file_hash
 import crate::app::program
-import crate::ports::{AppEnv, Console, Disk, Files, Guard, Policy, Terminal, env}
+import crate::ports::{AppEnv, Console, Disk, Files, Guard, Mind, Policy, Terminal, env}
+import crate::seen::store
 
 -- A program that dies (a panic) never sets a status: it exits with this.
 pub const DIED : u8 = 101
@@ -154,6 +155,8 @@ layer guard code = Layer::succeed $ env (Disk {
   inner = Arc::new (LiveTerminal {
     code,
   }),
+}) (Mind {
+  inner = Arc::new (store ()),
 })
 
 -- The program, on the live environment, with this process's arguments. A

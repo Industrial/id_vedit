@@ -54,7 +54,7 @@ test "write, read, edit and symbol from a shell"
   w   = run (&dir) (&["write", "a.rs"]) "fn main() {{\n    println!(\"hi\");\n}}\n"
   assert_eq! \-> w.status.code () \-> Some 0 \-> "{err (&w)}"
   assert! \-> (out (&w)).starts_with "created a.rs: 3 lines" \-> "{out (&w)}"
-  r = run (&dir) (&["read", "a.rs"]) ""
+  r = run (&dir) (&["read", "a.rs", "--anchors"]) ""
   shown = out (&r)
   assert! \-> shown.starts_with "a.rs 3 lines #" \-> "{shown}"
   second = (((shown.lines ().nth 2).unwrap_or "").split '|').next ().unwrap_or ""
@@ -74,12 +74,13 @@ test "write, read, edit and symbol from a shell"
 test "the MCP server answers each line and stops at the end of stdin"
   dir = scratch "mcp"
   (std::fs::write (&"{dir}/b.txt") "x\n").ok ()
-  lines = "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{}}}}\n{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":\"read\",\"arguments\":{{\"path\":\"b.txt\"}}}}}}\n"
+  lines = "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{}}}}\n{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":\"read\",\"arguments\":{{\"path\":\"b.txt\"}}}}}}\n{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{{\"name\":\"edit\",\"arguments\":{{\"path\":\"b.txt\",\"ops\":[{{\"op\":\"replace\",\"from\":\"1\",\"text\":\"y\"}}]}}}}}}\n"
   m = run (&dir) (&[]) lines
   assert_eq! \-> m.status.code () \-> Some 0
   said = out (&m)
-  assert_eq! \-> said.lines ().count () \-> 2 \-> "{said}"
-  assert! \-> said.contains "b.txt 1 lines" \-> "{said}"
+  assert_eq! \-> said.lines ().count () \-> 3 \-> "{said}"
+  assert! \-> said.contains "1\\tx" && said.contains "b.txt: 1 -> 1 lines" \-> "{said}"
+  assert_eq! \-> (std::fs::read_to_string (&"{dir}/b.txt")).unwrap_or_default () \-> "y\n"
 
 test "a policy file that does not load stops vedit with exit 2"
   dir = scratch "policy"

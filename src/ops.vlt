@@ -78,7 +78,7 @@ ops_of v =
       out.push (op_of one (i + 1))?
     Ok out
 
-anchors_of : &Op -> Vec Anchor
+pub anchors_of : &Op -> Vec Anchor
 anchors_of op =
   | op is Op::Replace a b _   = [a.clone (), b.clone ()].to_vec ()
   | op is Op::InsertAfter a _ = [a.clone ()].to_vec ()

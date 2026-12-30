@@ -1,7 +1,7 @@
 -- The command line (pure): the words after `vedit` to what they ask for.
 --
 --   vedit [mcp]                                   the MCP server on stdio
---   vedit read PATH [--lines N-M] [--around N]
+--   vedit read PATH [--lines N-M] [--around N] [--pages N-M] [--anchors]
 --   vedit edit PATH [OPS]                         OPS as JSON; from stdin when left out
 --   vedit write PATH [--replaces HASH]            the text on stdin
 --   vedit symbol PATH NAME [--op OP] [--line N]   the text on stdin unless OP is show
@@ -11,7 +11,7 @@
 
 import serde_json::{Map, Value}
 
-pub const USAGE : &str = "usage: vedit [mcp]                                  the MCP server on stdio\n       vedit read PATH [--lines N-M] [--around N]\n       vedit edit PATH [OPS]                       OPS: a JSON array of ops (stdin when left out)\n       vedit write PATH [--replaces HASH]          the text on stdin\n       vedit symbol PATH NAME [--op show|replace_body|insert_after] [--line N]\n                                                   the text on stdin unless --op show\n       vedit --version | --help\n  exit 0: done; 2: refused, failed or a bad command line"
+pub const USAGE : &str = "usage: vedit [mcp]                                  the MCP server on stdio\n       vedit read PATH [--lines N-M] [--around N] [--pages N-M] [--anchors]\n       vedit edit PATH [OPS]                       OPS: a JSON array of ops (stdin when left out)\n       vedit write PATH [--replaces HASH]          the text on stdin\n       vedit symbol PATH NAME [--op show|replace_body|insert_after] [--line N] [--anchors]\n                                                   the text on stdin unless --op show\n       vedit --version | --help\n  exit 0: done; 2: refused, failed or a bad command line"
 
 @derive Debug Clone PartialEq Eq
 pub data Command
@@ -40,6 +40,7 @@ flag_of : &str -> &str -> Option (&'static str, bool)
 flag_of tool name =
   | tool == "read" && name == "--lines"      = Some ("lines", false)
   | tool == "read" && name == "--around"     = Some ("around", false)
+  | tool == "read" && name == "--pages"      = Some ("pages", false)
   | tool == "write" && name == "--replaces"  = Some ("replaces", false)
   | tool == "symbol" && name == "--op"       = Some ("op", false)
   | tool == "symbol" && name == "--line"     = Some ("line", true)
@@ -70,6 +71,7 @@ asked_of tool words =
   mut it = words.iter ()
   loop
     Some word = it.next () else break
+    | word == "--anchors" && (tool == "read" || tool == "symbol") = args.insert ("anchors".to_string ()) (Value::Bool true)
     | word.starts_with "--" && word.len () > 2 =
       parts = word.split_once '='
       name  = (parts.map (\p -> p.0)).unwrap_or word
@@ -148,3 +150,10 @@ test "a bad command line is refused, not guessed at"
   loop
     Some line = it.next () else break
     assert! \-> (parse_args (&words line)).is_err () \-> "{line}"
+
+test "--anchors is a switch for read and symbol; --pages takes a range"
+  r = tool_of "read a.pdf --anchors --pages 2-3"
+  assert_eq! \-> r.args \-> json "{{\"path\":\"a.pdf\",\"anchors\":true,\"pages\":\"2-3\"}}"
+  s = tool_of "symbol a.rs f --anchors"
+  assert_eq! \-> s.args["anchors"] \-> true
+  assert! \-> (parse_args (&words "write a --anchors")).is_err ()

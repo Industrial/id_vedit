@@ -1,0 +1,102 @@
+-- PDF text (pure): the text of a page range, page by page, with pdf-extract
+-- (pure Rust, on lopdf). A parser that panics on a strange file is caught and
+-- becomes a refusal, never a dead server.
+
+import std::panic::{AssertUnwindSafe, catch_unwind}
+
+import pdf_extract::{Document, PlainTextOutput, output_doc_page}
+
+-- The pages asked for (clamped to the file) and how many the file has.
+@derive Debug Clone PartialEq Eq
+pub data Pdf
+  pub total usize
+  pub pages (Vec (usize, String))
+
+-- A page's text with its line ends trimmed and runs of blank lines made one.
+pub tidy : &str -> String
+tidy text =
+  mut out   = Vec::new () : Vec (&str)
+  mut blank = true
+  mut it = text.lines ()
+  loop
+    Some l = it.next () else break
+    t = l.trim_end ()
+    | t.is_empty () && blank = ()
+    | _                      =
+      out.push t
+      blank := t.is_empty ()
+  (out.join "\n").trim_end ().to_string ()
+
+written_into : &Document -> u32 -> &mut String -> bool
+written_into doc n s =
+  mut out = PlainTextOutput::new s
+  (output_doc_page doc (&mut out) n).is_ok ()
+
+page_text : &Document -> usize -> String
+page_text doc n =
+  mut s = String::new ()
+  _done = written_into doc ((u32::try_from n).unwrap_or 0) (&mut s)
+  tidy $ &s
+
+opened : &[u8] -> Result Document String
+opened bytes =
+  mut doc = ((Document::load_mem bytes).map_err (\e -> "not a PDF vedit can parse ({e})"))?
+  | doc.is_encrypted () = ((doc.decrypt "").map_err (\_ -> "an encrypted PDF; vedit has no password for it".to_string ()))?
+  Ok doc
+
+texts : &[u8] -> usize -> usize -> Result Pdf String
+texts bytes from to =
+  doc   = (opened bytes)?
+  total = doc.get_pages ().len ()
+  pages = (((from.max 1)..=(to.min total)).map (\n -> (n, page_text (&doc) n))).collect () : Vec (usize, String)
+  Ok (Pdf {
+    total,
+    pages,
+  })
+
+-- Pages `from..=to` (1-based, clamped) of the PDF in `bytes`.
+pub pdf_text : &[u8] -> usize -> usize -> Result Pdf String
+pdf_text bytes from to =
+  caught = catch_unwind (AssertUnwindSafe (move \-> texts bytes from to))
+  | caught is Ok r = r
+  | _              = Err $ "the PDF parser failed on this file".to_string ()
+
+-- A one-page PDF whose page shows `text` in Helvetica (none: an empty page,
+-- as a scan without a text layer looks), for the tests.
+@cfg test
+pub sample_pdf : Option (&str) -> Vec u8
+sample_pdf text =
+  content =
+    | text is Some t = "BT /F1 12 Tf 72 720 Td ({t}) Tj ET"
+    | _              = String::new ()
+  objects = ["<< /Type /Catalog /Pages 2 0 R >>".to_string (), "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string (), "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>".to_string (), "<< /Length {content.len ()} >>\nstream\n{content}\nendstream".to_string (), "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string ()].to_vec ()
+  mut out     = "%PDF-1.4\n".to_string ()
+  mut offsets = Vec::new () : Vec usize
+  mut it = objects.iter ().enumerate ()
+  loop
+    Some io = it.next () else break
+    (i, o) = io
+    offsets.push (out.len ())
+    out.push_str (&"{i + 1} 0 obj\n{o}\nendobj\n")
+  xref = out.len ()
+  out.push_str (&"xref\n0 {objects.len () + 1}\n0000000000 65535 f \n")
+  mut it2 = offsets.iter ()
+  loop
+    Some off = it2.next () else break
+    out.push_str (&format! \-> "{:010} 00000 n \n" \-> off)
+  out.push_str (&"trailer\n<< /Size {objects.len () + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n")
+  out.into_bytes ()
+
+test "a page's text, tidied; a page range is clamped to the file"
+  p = (pdf_text (&sample_pdf (Some "Hello PDF")) 1 9).expect "pdf"
+  assert_eq! \-> p.total \-> 1
+  assert_eq! \-> p.pages.len () \-> 1
+  assert! \-> p.pages[0].1.contains "Hello PDF" \-> "{p.pages[0].1}"
+  none = (pdf_text (&sample_pdf (Some "x")) 2 3).expect "pdf"
+  assert! \-> none.pages.is_empty ()
+
+test "an empty page has no text; a broken file is refused, not a panic"
+  scan = (pdf_text (&sample_pdf None) 1 1).expect "pdf"
+  assert_eq! \-> scan.pages[0].1 \-> ""
+  assert! \-> (pdf_text b"%PDF-1.4 garbage" 1 1).is_err ()
+  assert_eq! \-> tidy "a  \n\n\n\nb\n\n" \-> "a\n\nb"

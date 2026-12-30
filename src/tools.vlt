@@ -1,7 +1,15 @@
 -- The four tools, `read`, `edit`, `write` and `symbol`, over the capabilities.
--- Each one: the path through the policy, the file read, a pure decision
--- (`answer_*`), and at most one write, last. A refusal of any kind is decided
--- before the write, so nothing is ever half done.
+-- Each one: the path through the policy, the file read, what the agent has
+-- been shown of it (seen.vlt), a pure decision (`answer_*`), and at most one
+-- write, last. A refusal of any kind is decided before the write, so nothing
+-- is ever half done.
+--
+-- The owner's rule: never more tokens than the built-in Read, Edit and Write.
+-- So `read` answers as Read does (`N<TAB>text`, nothing else), and an edit
+-- names lines by those numbers; the view they came from (seen.vlt) says where
+-- the lines are now. `anchors` gives the hashed form, `N#hh|text`, instead.
+
+import std::sync::Arc
 
 import base64::Engine
 import base64::engine::general_purpose::STANDARD
@@ -10,13 +18,19 @@ import id_effect::{Effect, Need, Never, fail, need, succeed}
 import serde_json::{Map, Value}
 
 import crate::anchor::{Doc, MARK, anchor_of, doc_of, file_hash, parse_anchor, shown_range, text_of}
-import crate::ops::{Edited, Op, applied, lines_of_text, ops_of, summary}
-import crate::ports::{AppEnv, Disk, Policy}
+import crate::notebook::notebook_text
+import crate::ops::{CONTEXT, Edited, Op, anchors_of, applied, lines_of_text, ops_of, summary}
+import crate::pdf::pdf_text
+import crate::ports::{AppEnv, Disk, Mind, Policy}
+import crate::seen::{Miss, Seen, bare, resolved, viewed, wrote}
 import crate::span::spans_of
 
--- What `read` shows at most in one answer; a longer file is cut, with a note.
+-- What `read` shows at most in one answer, as the built-in Read: 2000 lines.
 pub const MAX_LINES : usize = 2000
 pub const MAX_BYTES : usize = 98304
+
+-- PDF pages in one answer, as the built-in Read.
+pub const MAX_PAGES : usize = 20
 
 -- Images larger than this are not sent.
 pub const MAX_IMAGE_BYTES : usize = 10485760
@@ -48,22 +62,31 @@ err_reply text = Reply {
 pub str_arg : &Value -> &str -> Option String
 str_arg args key = ((args.get key).and_then (\v -> v.as_str ())).map (\s -> s.to_string ())
 
+-- A switch: true, or the string "true".
+pub flag : &Value -> &str -> bool
+flag args key = (args.get key).is_some_and (\v -> v.as_bool () == Some true || v.as_str () == Some "true")
+
 -- A required string argument.
 needed : &Value -> &str -> &str -> Result String String
 needed args key tool = ((str_arg args key).filter (\s -> !s.is_empty ())).ok_or "{tool} needs {key}"
 
--- What one tool call will write, if anything, and what it answers.
+-- What one tool call will write, if anything, what it answers, whether that
+-- is a refusal, and what the agent knows of the file afterwards.
 @derive Debug Clone PartialEq Eq
 pub data Planned
   pub bytes  (Option (Vec u8))
   pub before (Option String)
   pub text   String
+  pub error  bool
+  pub seen   (Option Seen)
 
-answered : String -> Planned
-answered text = Planned {
+answered : String -> Option Seen -> Planned
+answered text seen = Planned {
   bytes = None,
   before = None,
   text,
+  error = false,
+  seen,
 }
 
 -- The text of a file an edit may change: UTF-8, or refused (never rewritten lossily).
@@ -86,30 +109,110 @@ mime_of path =
   | lower.ends_with ".webp"                            = Some "image/webp"
   | _                                                  = None
 
+-- A 1-based range as spelled: "N-M", "N" or "N-" (`key` names it in a refusal).
+numbered : &str -> &str -> Result (usize, usize) String
+numbered key r =
+  num = \s : &str -> s.trim ().parse () : Result usize std::num::ParseIntError
+  | r.split_once '-' is Some (a, b) =
+    from = ((num a).map_err (\_ -> "bad {key} {r}: use N-M"))?
+    to =
+      | b.trim ().is_empty () = usize::MAX
+      | _                     = ((num b).map_err (\_ -> "bad {key} {r}: use N-M"))?
+    | from == 0 || to < from = Err "bad {key} {r}: {key} count from 1 and the end is not before the start"
+    | _                      = Ok (from, to)
+  | _                               =
+    one = ((num r).map_err (\_ -> "bad {key} {r}: use N-M"))?
+    | one == 0 = Err "{key} count from 1"
+    | _        = Ok (one, one)
+
 -- The 1-based range to show: `lines` ("N-M", "N", "N-"), else `around` (a
 -- line or an anchor, AROUND lines each side), else the whole file.
 range_of : &Value -> Result (usize, usize) String
 range_of args =
-  | str_arg args "lines" is Some r =
-    num = \s : &str -> s.trim ().parse () : Result usize std::num::ParseIntError
-    | r.split_once '-' is Some (a, b) =
-      from = ((num a).map_err (\_ -> "bad lines {r}: use N-M"))?
-      to =
-        | b.trim ().is_empty () = usize::MAX
-        | _                     = ((num b).map_err (\_ -> "bad lines {r}: use N-M"))?
-      | from == 0 || to < from = Err "bad lines {r}: lines count from 1 and the end is not before the start"
-      | _                      = Ok (from, to)
-    | _                               =
-      one = ((num (&r)).map_err (\_ -> "bad lines {r}: use N-M"))?
-      | one == 0 = Err $ "lines count from 1".to_string ()
-      | _        = Ok (one, one)
+  | str_arg args "lines" is Some r  = numbered "lines" (&r)
   | str_arg args "around" is Some a =
     head = (((a.split '#').next ()).unwrap_or "").trim ().to_string ()
     n    = ((head.parse () : Result usize std::num::ParseIntError).map_err (\_ -> "bad around {a}: a line number or an anchor"))?
     Ok (n.saturating_sub AROUND, n + AROUND)
   | _                               = Ok (1, usize::MAX)
 
--- The lines `from..=to` of `doc` as `read` shows them, capped; and where the cut fell.
+-- One line as `read` shows it: as the built-in Read, `N<TAB>text`.
+pub plain : usize -> &str -> String
+plain n line = "{n}\t{line}"
+
+digits : usize -> usize
+digits n = n.to_string ().len ()
+
+-- The bytes of line `n` as `read` shows it, without its line end.
+width : &[String] -> usize -> usize
+width lines n = digits n + 1 + lines[n - 1].len ()
+
+-- The bytes lines first..=last take shown, newlines between them.
+span_len : &[String] -> usize -> usize -> usize
+span_len lines first last =
+  sum = ((first..=last).map (\n -> width lines n + 1)).sum () : usize
+  sum.saturating_sub 1
+
+-- The size of the built-in Read's answer for lines from..=to of a file
+-- (`newline`: it ends in one): `N<TAB>text` lines joined by newlines, at most
+-- MAX_LINES of them, and after the last line of a file that ends in a newline
+-- the empty line after it (`N+1<TAB>`). Measured on 310 real answers.
+pub builtin_len : &[String] -> bool -> usize -> usize -> usize
+builtin_len lines newline from to =
+  total = lines.len ()
+  first = from.max 1
+  last  = (to.min total).min (first + MAX_LINES - 1)
+  | first > last             = 0
+  | last == total && newline = span_len lines first last + 1 + digits (total + 1) + 1
+  | _                        = span_len lines first last
+
+-- Lines first..=last as `read` shows them.
+pub joined_plain : &[String] -> usize -> usize -> String
+joined_plain lines first last = (((first..=last).map (\n -> plain n (&lines[n - 1]))).collect () : Vec String).join "\n"
+
+-- More than one answer holds: the lines from `first` that fit, to ask for.
+over : &[String] -> usize -> usize -> String
+over lines first last =
+  mut k    = first
+  mut size = width lines first
+  loop
+    | k >= last || size + 1 + width lines (k + 1) > MAX_BYTES = break
+    size += 1 + width lines (k + 1)
+    k += 1
+  | size > MAX_BYTES = "line {first} alone is {size} bytes, over the {MAX_BYTES}-byte limit of one answer"
+  | _                = "lines {first}-{last} are over the {MAX_BYTES}-byte limit of one answer: read lines {first}-{k}"
+
+cut_note : usize -> usize -> String
+cut_note next asked = "\n[cut: read lines {next}-{asked} for the rest]"
+
+-- A range longer than MAX_LINES: as many lines as leave room for the note
+-- within the built-in's answer for the same range.
+cut : &[String] -> bool -> usize -> usize -> usize -> (String, usize)
+cut lines newline first last asked =
+  budget   = builtin_len lines newline first asked
+  mut end  = last
+  mut size = span_len lines first last
+  loop
+    | end <= first || size + (cut_note (end + 1) asked).len () <= budget = break
+    size -= width lines end + 1
+    end -= 1
+  ("{joined_plain lines first end}{cut_note (end + 1) asked}", end)
+
+-- What `read` answers for lines from..=to of a text, and the last line it
+-- showed (0: none). Never more bytes than the built-in Read's answer.
+pub plain_read : &[String] -> bool -> usize -> usize -> (String, usize)
+plain_read lines newline from to =
+  total = lines.len ()
+  first = from.max 1
+  asked = to.min total
+  last  = asked.min (first + MAX_LINES - 1)
+  | total == 0                                 = ("empty file".to_string (), 0)
+  | first > total                              = ("the file has {total} lines: nothing at line {first}", 0)
+  | span_len lines first last > MAX_BYTES      = (over lines first last, 0)
+  | last == asked                              = (joined_plain lines first last, last)
+  | _                                          = cut lines newline first last asked
+
+-- The lines `from..=to` of `doc` in the hashed form, capped; and where the cut fell.
 capped : &Doc -> usize -> usize -> (String, Option usize)
 capped doc from to =
   last    = to.min (doc.lines.len ())
@@ -126,7 +229,7 @@ capped doc from to =
         | _                                                                  = out.push_str (&line)
   (out, cut)
 
--- `read` of a text file.
+-- `read` of a text file with `anchors`: a header, then `N#hh|text` lines.
 pub shown_text : &str -> &[u8] -> (usize, usize) -> String
 shown_text label bytes range =
   (from, to) = range
@@ -142,72 +245,165 @@ shown_text label bytes range =
   | cut is Some n             = "{head}{body}[cut at line {n}: read lines {n}-{to.min total} for the rest]\n"
   | _                         = "{head}{body}"
 
--- What `read` answers for the bytes of `label`.
-pub answer_read : &str -> &Value -> Option (Vec u8) -> Result Reply String
-answer_read label args bytes =
+-- `read` of a text file: the reply, and what the agent knows afterwards.
+text_read : &Value -> Vec u8 -> &Seen -> &str -> Result (Reply, Option Seen) String
+text_read args b seen label =
   range = (range_of args)?
+  hash  = file_hash $ &b
+  | flag args "anchors" = Ok (ok_reply $ shown_text label (&b) range, Some $ wrote seen hash)
+  | _                   =
+    (from, to)   = range
+    doc          = doc_of $ &String::from_utf8_lossy (&b)
+    (text, last) = plain_read (&doc.lines) doc.newline from to
+    | last == 0 = Ok (ok_reply text, None)
+    | _         = Ok (ok_reply text, Some $ viewed seen (from.max 1) last hash (Arc::new doc.lines))
+
+-- `read` of a PDF: the text of `pages` ("N-M", default the first MAX_PAGES),
+-- page by page; a PDF with no text there (a scan) is refused.
+pub pdf_read : &str -> &Value -> &[u8] -> Result Reply String
+pdf_read label args b =
+  (from, to) =
+    | str_arg args "pages" is Some p = (numbered "pages" (&p))?
+    | _                              = (1, MAX_PAGES)
+  last = to.min (from + MAX_PAGES - 1)
+  pdf  = (((pdf_text b from last).map_err (\e -> "{label}: {e}")))?
+  pdf_answer label from to pdf
+
+-- The answer for pages from..=to (`to`: as asked) of what was extracted.
+pub pdf_answer : &str -> usize -> usize -> crate::pdf::Pdf -> Result Reply String
+pdf_answer label from to pdf =
+  end  = (to.min (from + MAX_PAGES - 1)).min pdf.total
+  body = ((pdf.pages.iter ().map (\p -> "[page {p.0}]\n{p.1}")).collect () : Vec String).join "\n"
+  more =
+    | end < pdf.total && to > end = "\n[more: pages {end + 1}-{to.min pdf.total}]"
+    | _                           = String::new ()
+  | from > pdf.total                               = Err "{label} has {pdf.total} pages: nothing at page {from}"
+  | pdf.pages.iter ().all (\p -> p.1.is_empty ()) = Err "{label}: no text on pages {from}-{end} of {pdf.total} (a scan?); vedit does not OCR, the built-in Read shows PDF pages as images"
+  | body.len () > MAX_BYTES                        = Err "{label}: pages {from}-{end} are over the {MAX_BYTES}-byte limit of one answer: ask for fewer pages"
+  | _                                              = Ok $ ok_reply "{label} PDF, {pdf.total} pages\n{body}{more}"
+
+-- What `read` answers for the bytes of `label`, and what the agent knows afterwards.
+pub answer_read : &str -> &Value -> Option (Vec u8) -> &Seen -> Result (Reply, Option Seen) String
+answer_read label args bytes seen =
+  lower  = label.to_lowercase ()
+  ranged = (args.get "lines").is_some () || (args.get "around").is_some ()
   | bytes is None   = Err "no such file: {label}"
   | bytes is Some b =
-    | mime_of label is Some mime =
+    | mime_of label is Some mime                    =
       | b.len () > MAX_IMAGE_BYTES = Err "{label}: image of {b.len ()} bytes, over the {MAX_IMAGE_BYTES} limit"
       | _                          = Ok (Reply {
-        text = "{label} {mime}, {b.len ()} bytes",
+        text = String::new (),
         error = false,
         image = Some (mime.to_string (), STANDARD.encode (&b)),
-      })
-    | _                          =
-      | label.to_lowercase ().ends_with ".pdf"        = Err "{label}: PDF is not read by vedit yet (Industrial/id_vedit#1)"
-      | (b.iter ().take 8192).any (\c -> *c == 0)     = Err "{label}: binary, {b.len ()} bytes; vedit reads text and images"
-      | _                                             = Ok $ ok_reply $ shown_text label (&b) range
+      }, None)
+    | lower.ends_with ".pdf"                        = Ok ((pdf_read label args (&b))?, None)
+    | lower.ends_with ".ipynb" && !ranged           = Ok (ok_reply ((notebook_text (&String::from_utf8_lossy (&b))).map_err (\e -> "{label}: {e}; read it with lines for the JSON"))?, None)
+    | (b.iter ().take 8192).any (\c -> *c == 0)     = Err "{label}: binary, {b.len ()} bytes; vedit reads text, images, PDFs and notebooks"
+    | _                                             = text_read args b seen label
 
 -- edit ------------------------------------------------------------------
 
-pub answer_edit : &str -> &Value -> Option (Vec u8) -> Result Planned String
-answer_edit label args bytes =
+-- The built-in Edit answers "The file PATH has been updated successfully.";
+-- an edit's reply is never longer. The fresh anchors go first, then the hunks.
+pub budgeted : String -> &str -> String
+budgeted full abs =
+  budget = "The file {abs} has been updated successfully.".len ()
+  heads  = ((full.lines ().map hunk_head).collect () : Vec String).join "\n"
+  first  = ((full.lines ().next ()).unwrap_or "").to_string ()
+  | full.len () <= budget      = full
+  | heads.len () < budget      = "{heads}\n"
+  | _                          = "{first}\n"
+
+hunk_head : &str -> String
+hunk_head l =
+  | l.starts_with "@ " = (((l.split_once ": ").map (\p -> p.0)).unwrap_or l).to_string ()
+  | _                  = l.to_string ()
+
+-- A line number that does not name a line now: refused, with the lines
+-- around where it went (shown, so a view) when it changed.
+missed : &str -> Doc -> String -> &Seen -> Miss -> Result Planned String
+missed label doc hash seen miss =
+  total = doc.lines.len ()
+  | miss is Miss::Unread l      = Err "line {l} of {label} was not shown to you: read it first (or give N#hh anchors from read with anchors)"
+  | miss is Miss::Backwards a b = Err "the range {a}-{b} ends before it starts"
+  | miss is Miss::Changed l at  =
+    from = (at.saturating_sub CONTEXT).max 1
+    to   = (at + CONTEXT).min total
+    | total == 0 = Err "line {l} changed since you read it: {label} is empty now; nothing written"
+    | _          = Ok (Planned {
+      bytes = None,
+      before = None,
+      text = "refused: line {l} changed since you read it; nothing written. Lines {from}-{to} now:\n{joined_plain (&doc.lines) from to}",
+      error = true,
+      seen = Some $ viewed seen from to hash (Arc::new doc.lines),
+    })
+
+pub answer_edit : &str -> &str -> &Value -> Option (Vec u8) -> &Seen -> Result Planned String
+answer_edit label abs args bytes seen =
   ops          = (ops_of ((args.get "ops").unwrap_or (&Value::Null)))?
   (text, hash) = (text_for_edit label bytes)?
   doc          = doc_of $ &text
-  e            = (applied (&doc) (&ops))?
-  committed doc e hash label
+  numbers      = ops.iter ().any (\op -> (anchors_of op).iter ().any bare)
+  placed       = resolved seen (&doc) (&hash) (&ops)
+  | placed is Err miss = missed label doc hash seen miss
+  | placed is Ok fixed =
+    e = (applied (&doc) (&fixed))?
+    reply =
+      | numbers = "{label}: {doc.lines.len ()} -> {e.doc.lines.len ()} lines\n"
+      | _       = budgeted (summary label (&doc) (&e)) abs
+    committed e hash reply seen
 
-committed : Doc -> Edited -> String -> &str -> Result Planned String
-committed before e hash label = Ok (Planned {
-  bytes = Some $ (text_of $ &e.doc).into_bytes (),
-  before = Some hash,
-  text = summary label (&before) (&e),
-})
+committed : Edited -> String -> String -> &Seen -> Result Planned String
+committed e hash reply seen =
+  bytes = (text_of $ &e.doc).into_bytes ()
+  now   = file_hash $ &bytes
+  Ok (Planned {
+    bytes = Some bytes,
+    before = Some hash,
+    text = reply,
+    error = false,
+    seen = Some $ wrote seen now,
+  })
 
 -- write -----------------------------------------------------------------
 
-pub answer_write : &str -> &Value -> Option (Vec u8) -> Result Planned String
-answer_write label args bytes =
+-- A file that exists is overwritten when `replaces` is its hash now, or when
+-- the agent knows it as it is now (read it, or wrote it, since it last changed).
+pub answer_write : &str -> &Value -> Option (Vec u8) -> &Seen -> Result Planned String
+answer_write label args bytes seen =
   text     = ((args.get "text").and_then (\v -> v.as_str ())).ok_or "write needs text"
   body     = (text.map (\t -> t.to_string ()))?
   replaces = (str_arg args "replaces").map (\r -> (r.trim_start_matches MARK).to_string ())
   lines    = (doc_of $ &body).lines.len ()
   new_hash = file_hash $ body.as_bytes ()
+  after    = Some $ wrote seen (new_hash.clone ())
   | bytes is None   =
     | replaces.is_some () = Err "{label} does not exist: leave out replaces to create it"
     | _                   = Ok (Planned {
       bytes = Some $ body.into_bytes (),
       before = None,
-      text = "created {label}: {lines} lines {MARK}{new_hash}\n",
+      text = "created {label}: {lines} lines\n",
+      error = false,
+      seen = after,
     })
   | bytes is Some b =
-    now = file_hash $ &b
-    old = (doc_of $ &String::from_utf8_lossy (&b)).lines.len ()
-    | replaces.is_none ()                 = Err "{label} exists ({old} lines {MARK}{now}): pass replaces={now} to overwrite it, or use edit"
-    | replaces.as_deref () != Some (&now) = Err "{label} changed: it is {MARK}{now} now, not {MARK}{replaces.unwrap_or_default ()}; nothing written"
-    | _                                   = Ok (Planned {
+    now   = file_hash $ &b
+    old   = (doc_of $ &String::from_utf8_lossy (&b)).lines.len ()
+    known = seen.known.as_deref () == Some (&now)
+    | replaces.is_none () && !known                    = Err "{label} exists and you have not read it as it is now ({old} lines {MARK}{now}): read it, or pass replaces={now}"
+    | replaces.is_some () && replaces != Some (now.clone ()) = Err "{label} changed: it is {MARK}{now} now, not {MARK}{replaces.unwrap_or_default ()}; nothing written"
+    | _                                                = Ok (Planned {
       bytes = Some $ body.into_bytes (),
       before = Some now,
-      text = "replaced {label}: {old} -> {lines} lines {MARK}{new_hash}\n",
+      text = "replaced {label}: {old} -> {lines} lines\n",
+      error = false,
+      seen = after,
     })
 
 -- symbol ----------------------------------------------------------------
 
-pub answer_symbol : &str -> &str -> &Value -> Option (Vec u8) -> Result Planned String
-answer_symbol label path args bytes =
+pub answer_symbol : &str -> &str -> &Value -> Option (Vec u8) -> &Seen -> Result Planned String
+answer_symbol label path args bytes seen =
   name         = (needed args "name" "symbol")?
   op           = (str_arg args "op").unwrap_or ("show".to_string ())
   (text, hash) = (text_for_edit label bytes)?
@@ -223,24 +419,23 @@ answer_symbol label path args bytes =
     from  = parse_anchor (&anchor_of s.from (&doc.lines[s.from - 1]))
     to    = parse_anchor (&anchor_of s.to (&doc.lines[s.to - 1]))
     new   = lines_of_text $ &(str_arg args "text").unwrap_or_default ()
-    | op == "show"         = Ok $ answered "{label} {s.kind} {name} lines {s.from}-{s.to}\n{shown_range (&doc) s.from s.to}"
-    | op == "replace_body" =
+    head  = "{label} {s.kind} {name} lines {s.from}-{s.to}\n"
+    | op == "show" && flag args "anchors" = Ok $ answered "{head}{shown_range (&doc) s.from s.to}" (Some $ wrote seen hash)
+    | op == "show"                        = Ok $ answered "{head}{joined_plain (&doc.lines) s.from s.to}" (Some $ viewed seen s.from s.to hash (Arc::new (doc.lines.clone ())))
+    | op == "replace_body"                =
       e = (applied (&doc) (&[Op::Replace from? to? new].to_vec ()))?
-      committed doc e hash label
-    | op == "insert_after" =
+      said = budgeted (summary label (&doc) (&e)) path
+      committed e hash said seen
+    | op == "insert_after"                =
       e = (applied (&doc) (&[Op::InsertAfter to? new].to_vec ()))?
-      committed doc e hash label
-    | _                    = Err "symbol op is show, replace_body or insert_after, not {op}"
+      said = budgeted (summary label (&doc) (&e)) path
+      committed e hash said seen
+    | _                                   = Err "symbol op is show, replace_body or insert_after, not {op}"
 
 starts : &[crate::span::Span] -> String
 starts spans = ((spans.iter ().map (\s -> s.from.to_string ())).collect () : Vec String).join ", "
 
 -- The effects ------------------------------------------------------------
-
-lifted : given <A: Send + 'static> Result A String -> Effect A String AppEnv
-lifted r =
-  | r is Ok a  = succeed a
-  | r is Err e = fail e
 
 allowed : &'static str -> String -> Effect String String AppEnv
 allowed tool path =
@@ -257,12 +452,32 @@ stored path bytes before =
   d : Need Disk = need ()
   d.flat_map (move \d -> (d.inner.write path bytes before).any_env ())
 
--- The plan carried out: its one write, if it has one, then its answer.
+recalled : String -> Effect Seen String AppEnv
+recalled path =
+  m : Need Mind = need ()
+  m.flat_map (move \m -> (m.inner.recall path).widen ().any_env ())
+
+-- What the agent knows of the file now, kept; nothing when it did not change.
+remembered : String -> Option Seen -> Effect () String AppEnv
+remembered path seen =
+  | seen is Some s =
+    m : Need Mind = need ()
+    m.flat_map (move \m -> (m.inner.keep path s).widen ().any_env ())
+  | _              = succeed (())
+
+-- The plan carried out: its one write, if it has one, what the agent now
+-- knows, then its answer.
 commit : String -> Planned -> Effect Reply String AppEnv
 commit abs p =
-  text = p.text
-  | p.bytes is None   = succeed $ ok_reply text
-  | p.bytes is Some b = (stored abs b p.before).map (move \_ -> ok_reply text)
+  reply = Reply {
+    text = p.text,
+    error = p.error,
+    image = None,
+  }
+  seen = p.seen
+  key  = abs.clone ()
+  | p.bytes is None   = (remembered key seen).map (move \_ -> reply)
+  | p.bytes is Some b = ((stored abs b p.before).flat_map (move \_ -> remembered key seen)).map (move \_ -> reply)
 
 -- What a tool decides, given the label the agent used, the resolved path and the bytes there.
 @derive Clone Copy
@@ -272,11 +487,11 @@ data Tool
   | Write
   | Symbol
 
-decided : Tool -> &str -> &str -> &Value -> Option (Vec u8) -> Result Planned String
-decided tool label abs args bytes =
-  | tool is Tool::Edit   = answer_edit label args bytes
-  | tool is Tool::Write  = answer_write label args bytes
-  | _                    = answer_symbol label abs args bytes
+decided : Tool -> &str -> &str -> &Value -> Option (Vec u8) -> &Seen -> Result Planned String
+decided tool label abs args bytes seen =
+  | tool is Tool::Edit  = answer_edit label abs args bytes seen
+  | tool is Tool::Write = answer_write label args bytes seen
+  | _                   = answer_symbol label abs args bytes seen
 
 audit_name : Tool -> &'static str
 audit_name tool =
@@ -285,17 +500,21 @@ audit_name tool =
   | tool is Tool::Write  = "vedit:write"
   | tool is Tool::Symbol = "vedit:symbol"
 
--- read keeps its image: the reply is built here, not from a plan.
 run_at : Tool -> String -> Value -> String -> Effect Reply String AppEnv
 run_at tool label args abs =
-  (loaded (abs.clone ())).flat_map (move \bytes -> finished tool label args abs bytes)
+  (loaded (abs.clone ())).flat_map (move \bytes -> (recalled (abs.clone ())).flat_map (move \seen -> finished tool label args abs bytes seen))
 
-finished : Tool -> String -> Value -> String -> Option (Vec u8) -> Effect Reply String AppEnv
-finished tool label args abs bytes =
-  | tool is Tool::Read = lifted $ answer_read (&label) (&args) bytes
+-- read keeps its image: the reply is built here, not from a plan.
+finished : Tool -> String -> Value -> String -> Option (Vec u8) -> Seen -> Effect Reply String AppEnv
+finished tool label args abs bytes seen =
+  | tool is Tool::Read =
+    read = answer_read (&label) (&args) bytes (&seen)
+    | read is Ok (r, s) = (remembered abs s).map (move \_ -> r)
+    | read is Err why   = fail why
   | _                  =
-    | decided tool (&label) (&abs) (&args) bytes is Ok p    = commit abs p
-    | decided tool (&label) (&abs) (&args) bytes is Err why = fail why
+    plan = decided tool (&label) (&abs) (&args) bytes (&seen)
+    | plan is Ok p    = commit abs p
+    | plan is Err why = fail why
 
 run_tool : Tool -> Value -> Effect Reply String AppEnv
 run_tool tool args =
@@ -338,14 +557,14 @@ tool_def name about props required =
 ops_schema : (String, Value)
 ops_schema =
   item = serde_json::from_str "{{\"type\":\"object\",\"properties\":{{\"op\":{{\"enum\":[\"replace\",\"insert_after\",\"delete\"]}},\"from\":{{\"type\":\"string\"}},\"to\":{{\"type\":\"string\"}},\"at\":{{\"type\":\"string\"}},\"text\":{{\"type\":\"string\"}}}},\"required\":[\"op\"]}}" : Result Value serde_json::Error
-  m = ([prop "type" "array", prop "description" "applied together, every anchor as read: replace {{from,to?,text}}, insert_after {{at,text}} (at 0: file start), delete {{from,to?}}", ("items".to_string (), item.unwrap_or (Value::Null))].to_vec ().into_iter ()).collect () : Map String Value
+  m = ([prop "type" "array", prop "description" "applied together, line numbers as read showed them: replace {{from,to?,text}}, insert_after {{at,text}} (at 0: file start), delete {{from,to?}}", ("items".to_string (), item.unwrap_or (Value::Null))].to_vec ().into_iter ()).collect () : Map String Value
   ("ops".to_string (), Value::Object m)
 
 pub definitions : Vec Value
 definitions =
-  read_def   = tool_def "read" "Read a file: each line as N#hh|text, the anchor N#hh that edit takes. Header: lines and the file hash write takes. Images come back as images." ([described "path" "string" "the file", described "lines" "string" "N-M, N or N- (default: all, cut at 2000 lines)", described "around" "string" "a line or anchor: 5 lines each side"].to_vec ()) $ ["path"].to_vec ()
-  edit_def   = tool_def "edit" "Edit lines by anchor. A stale anchor refuses the whole call (nothing written) and the reply shows the current lines with fresh anchors. The reply shows the changed lines with fresh anchors." ([described "path" "string" "the file", ops_schema ()].to_vec ()) $ ["path", "ops"].to_vec ()
-  write_def  = tool_def "write" "Create a file, or overwrite one whose hash (from read) is replaces." ([described "path" "string" "the file", described "text" "string" "the whole content", described "replaces" "string" "the current file hash; needed to overwrite"].to_vec ()) $ ["path", "text"].to_vec ()
+  read_def   = tool_def "read" "Read a file as N<TAB>text lines (cut at 2000), images as images, PDFs as text (pages), notebooks as cells." ([described "path" "string" "the file", described "lines" "string" "N-M, N or N-", described "around" "string" "a line: 5 lines each side", described "pages" "string" "PDF pages N-M (20 at most)", described "anchors" "boolean" "lines as N#hh|text with a file hash header"].to_vec ()) $ ["path"].to_vec ()
+  edit_def   = tool_def "edit" "Edit lines by the numbers read showed, even after other edits: a line that changed since refuses the whole call (nothing written) and the reply shows it now. N#hh anchors also work." ([described "path" "string" "the file", ops_schema ()].to_vec ()) $ ["path", "ops"].to_vec ()
+  write_def  = tool_def "write" "Create a file, or overwrite one you have read (or whose hash is replaces)." ([described "path" "string" "the file", described "text" "string" "the whole content", described "replaces" "string" "the current file hash"].to_vec ()) $ ["path", "text"].to_vec ()
   symbol_def = tool_def "symbol" "A definition by name (vctx's code index extractor): show it, replace it whole (replace_body), or insert after it." ([described "path" "string" "the file", described "name" "string" "the definition's name", described "op" "string" "show (default), replace_body, insert_after", described "text" "string" "the new definition, or what to insert", described "line" "integer" "its first line, when the name is defined more than once"].to_vec ()) $ ["path", "name"].to_vec ()
   [read_def, edit_def, write_def, symbol_def].to_vec ()
 
@@ -361,62 +580,146 @@ import crate::anchor::line_hash
 called : &World -> &str -> &str -> Reply
 called w tool json = ran w $ call (tool.to_string ()) ((serde_json::from_str json).expect "json")
 
-test "read: anchored lines, a range, around a line, and the file hash"
+test "read: N<TAB>text lines as the built-in shows them, a range, around a line"
   w    = world (&[("a.txt", "one\ntwo\nthree\n")])
   all  = called (&w) "read" "{{\"path\":\"a.txt\"}}"
+  assert_eq! \-> all.text \-> "1\tone\n2\ttwo\n3\tthree"
+  assert! \-> !all.error
+  part = called (&w) "read" "{{\"path\":\"a.txt\",\"lines\":\"2-3\"}}"
+  assert_eq! \-> part.text \-> "2\ttwo\n3\tthree"
+  one = called (&w) "read" "{{\"path\":\"a.txt\",\"lines\":\"2\"}}"
+  assert_eq! \-> one.text \-> "2\ttwo"
+  tail = called (&w) "read" "{{\"path\":\"a.txt\",\"lines\":\"2-\"}}"
+  assert! \-> tail.text.contains "3\tthree" \-> "{tail.text}"
+  near = called (&w) "read" "{{\"path\":\"a.txt\",\"around\":\"1#zz\"}}"
+  assert! \-> near.text.contains "1\tone" && near.text.contains "3\tthree" \-> "{near.text}"
+  past = called (&w) "read" "{{\"path\":\"a.txt\",\"lines\":\"9\"}}"
+  assert_eq! \-> past.text \-> "the file has 3 lines: nothing at line 9"
+
+test "read with anchors: a header with the file hash, then N#hh|text"
+  w    = world (&[("a.txt", "one\ntwo\nthree\n")])
+  all  = called (&w) "read" "{{\"path\":\"a.txt\",\"anchors\":true}}"
   hash = file_hash b"one\ntwo\nthree\n"
   head = "a.txt 3 lines {MARK}{hash}\n"
   assert! \-> all.text.starts_with (&head) && !all.error \-> "{all.text}"
   assert! \-> all.text.ends_with (&crate::anchor::shown 3 "three") \-> "{all.text}"
-  part = called (&w) "read" "{{\"path\":\"a.txt\",\"lines\":\"2-3\"}}"
+  part = called (&w) "read" "{{\"path\":\"a.txt\",\"lines\":\"2-3\",\"anchors\":\"true\"}}"
   assert! \-> part.text.starts_with "a.txt lines 2-3 of 3" && !part.text.contains "|one" \-> "{part.text}"
-  one = called (&w) "read" "{{\"path\":\"a.txt\",\"lines\":\"2\"}}"
-  assert! \-> one.text.contains "|two\n" && !one.text.contains "|three" \-> "{one.text}"
-  tail = called (&w) "read" "{{\"path\":\"a.txt\",\"lines\":\"2-\"}}"
-  assert! \-> tail.text.contains "|three" \-> "{tail.text}"
-  near = called (&w) "read" "{{\"path\":\"a.txt\",\"around\":\"1#zz\"}}"
-  assert! \-> near.text.contains "|one" && near.text.contains "|three" \-> "{near.text}"
-  past = called (&w) "read" "{{\"path\":\"a.txt\",\"lines\":\"9\"}}"
+  past = called (&w) "read" "{{\"path\":\"a.txt\",\"lines\":\"9\",\"anchors\":true}}"
   assert! \-> past.text.contains "nothing at line 9" \-> "{past.text}"
 
 test "read refuses what it cannot show, and the policy refuses credentials"
   w = world (&[("b.bin", "a\u{0}b"), ("d.pdf", "%PDF"), ("e.txt", "")])
-  mut it = [("{{\"path\":\"none.txt\"}}", "no such file"), ("{{\"path\":\"b.bin\"}}", "binary"), ("{{\"path\":\"d.pdf\"}}", "PDF"), ("{{\"path\":\".env\"}}", "refused by vctx policy"), ("{{\"path\":\"/etc/x\"}}", "outside"), ("{{}}", "needs path"), ("{{\"path\":\"e.txt\",\"lines\":\"x\"}}", "bad lines"), ("{{\"path\":\"e.txt\",\"lines\":\"3-1\"}}", "bad lines"), ("{{\"path\":\"e.txt\",\"lines\":\"0\"}}", "count from 1"), ("{{\"path\":\"e.txt\",\"lines\":\"x-2\"}}", "bad lines"), ("{{\"path\":\"e.txt\",\"lines\":\"1-x\"}}", "bad lines"), ("{{\"path\":\"e.txt\",\"around\":\"x\"}}", "bad around")].into_iter ()
+  mut it = [("{{\"path\":\"none.txt\"}}", "no such file"), ("{{\"path\":\"b.bin\"}}", "binary"), ("{{\"path\":\"d.pdf\"}}", "not a PDF"), ("{{\"path\":\"d.pdf\",\"pages\":\"x\"}}", "bad pages"), ("{{\"path\":\".env\"}}", "refused by vctx policy"), ("{{\"path\":\"/etc/x\"}}", "outside"), ("{{}}", "needs path"), ("{{\"path\":\"e.txt\",\"lines\":\"x\"}}", "bad lines"), ("{{\"path\":\"e.txt\",\"lines\":\"3-1\"}}", "bad lines"), ("{{\"path\":\"e.txt\",\"lines\":\"0\"}}", "count from 1"), ("{{\"path\":\"e.txt\",\"lines\":\"x-2\"}}", "bad lines"), ("{{\"path\":\"e.txt\",\"lines\":\"1-x\"}}", "bad lines"), ("{{\"path\":\"e.txt\",\"around\":\"x\"}}", "bad around")].into_iter ()
   loop
     Some case = it.next () else break
     (json, why) = case
     r = called (&w) "read" json
     assert! \-> r.error && r.text.contains why \-> "{json}: {r.text}"
   empty = called (&w) "read" "{{\"path\":\"e.txt\"}}"
-  assert! \-> empty.text.starts_with "e.txt 0 lines" \-> "{empty.text}"
+  assert_eq! \-> empty.text \-> "empty file"
   none = called (&w) "frob" "{{}}"
   assert! \-> none.error && none.text.contains "no tool frob"
 
-test "read: an image comes back as image content"
+test "read: an image comes back as image content alone"
   w = world (&[("p.png", "\u{89}PNG")])
   r = called (&w) "read" "{{\"path\":\"p.png\"}}"
-  assert! \-> !r.error && r.text.contains "image/png" \-> "{r.text}"
+  assert! \-> !r.error && r.text.is_empty () \-> "{r.text}"
   assert_eq! \-> (r.image.clone ()).map (\i -> i.0) \-> Some ("image/png".to_string ())
   mut it = ["a.jpg", "a.JPEG", "a.gif", "a.webp"].into_iter ()
   loop
     Some name = it.next () else break
     assert! \-> (mime_of name).is_some () \-> "{name}"
   big = [0u8].repeat (MAX_IMAGE_BYTES + 1)
-  assert! \-> (answer_read "x.png" (&Value::Null) (Some big)).is_err ()
+  assert! \-> (answer_read "x.png" (&Value::Null) (Some big) (&Seen::default ())).is_err ()
 
-test "read cuts a long file and says where to go on"
+test "read: a PDF as text, page by page; a scan is refused"
+  pdf   = crate::pdf::sample_pdf (Some "Hello PDF")
+  scan  = crate::pdf::sample_pdf None
+  r     = (pdf_read "a.pdf" (&Value::Null) (&pdf)).expect "pdf"
+  assert! \-> r.text.starts_with "a.pdf PDF, 1 pages\n[page 1]\n" && r.text.contains "Hello PDF" \-> "{r.text}"
+  paged = (pdf_read "a.pdf" (&parsed "{{\"pages\":\"1\"}}") (&pdf)).expect "pdf"
+  assert_eq! \-> paged.text \-> r.text
+  past  = pdf_read "a.pdf" (&parsed "{{\"pages\":\"3-4\"}}") (&pdf)
+  assert! \-> (past.unwrap_err ()).contains "has 1 pages" \-> "past"
+  none  = pdf_read "s.pdf" (&Value::Null) (&scan)
+  assert! \-> (none.unwrap_err ()).contains "a scan?" \-> "scan"
+
+test "read: a notebook as cells, or as JSON with lines"
+  nb = "{{\"cells\":[{{\"cell_type\":\"code\",\"source\":\"x = 1\",\"outputs\":[]}}]}}"
+  w  = world (&[("n.ipynb", nb), ("bad.ipynb", "nope")])
+  r  = called (&w) "read" "{{\"path\":\"n.ipynb\"}}"
+  assert_eq! \-> r.text \-> "[cell 1]\nx = 1"
+  raw = called (&w) "read" "{{\"path\":\"n.ipynb\",\"lines\":\"1\"}}"
+  assert! \-> raw.text.starts_with "1\t{{" \-> "{raw.text}"
+  bad = called (&w) "read" "{{\"path\":\"bad.ipynb\"}}"
+  assert! \-> bad.error && bad.text.contains "read it with lines" \-> "{bad.text}"
+
+test "read cuts a long range within the built-in's bytes and says where to go on"
   long = ((1..=2100).map (\n -> "line {n}\n")).collect () : String
   w    = world (&[("l.txt", long.as_str ())])
   r    = called (&w) "read" "{{\"path\":\"l.txt\"}}"
-  assert! \-> r.text.contains "[cut at line 2001: read lines 2001-2100 for the rest]" \-> "{r.text.len ()}"
+  assert! \-> r.text.contains "-2100 for the rest]" \-> "{r.text.len ()}"
+  doc = doc_of $ &long
+  assert! \-> r.text.len () <= builtin_len (&doc.lines) true 1 2100
+  a = called (&w) "read" "{{\"path\":\"l.txt\",\"anchors\":true}}"
+  assert! \-> a.text.contains "[cut at line 2001: read lines 2001-2100 for the rest]" \-> "{a.text.len ()}"
 
-test "edit: changed lines come back with fresh anchors; the file is written once"
+test "read: a range over the byte limit names the lines that fit"
+  wide = "x".repeat 60000
+  text = "{wide}\n{wide}\n"
+  doc  = doc_of $ &text
+  (two, l2) = plain_read (&doc.lines) true 1 2
+  assert! \-> two.contains "read lines 1-1" && l2 == 0 \-> "{two}"
+  huge = doc_of $ &"x".repeat 100000
+  (one, l1) = plain_read (&huge.lines) false 1 1
+  assert! \-> one.contains "line 1 alone" && l1 == 0 \-> "{one}"
+
+test "edit by line numbers: lands on the lines read showed, even after other edits"
+  w = world (&[("a.txt", "one\ntwo\nthree\nfour\n")])
+  _r = called (&w) "read" "{{\"path\":\"a.txt\"}}"
+  e1 = called (&w) "edit" "{{\"path\":\"a.txt\",\"ops\":[{{\"op\":\"insert_after\",\"at\":\"1\",\"text\":\"one.5\"}}]}}"
+  assert_eq! \-> e1.text \-> "a.txt: 4 -> 5 lines\n"
+  e2 = called (&w) "edit" "{{\"path\":\"a.txt\",\"ops\":[{{\"op\":\"replace\",\"from\":\"3\",\"to\":\"4\",\"text\":\"THREE-FOUR\"}}]}}"
+  assert! \-> !e2.error \-> "{e2.text}"
+  assert_eq! \-> file (&w) "a.txt" \-> Some ("one\none.5\ntwo\nTHREE-FOUR\n".to_string ())
+  assert_eq! \-> writes (&w) \-> 2
+
+test "edit by line numbers: a changed line refuses and shows the lines now; unread lines are refused"
+  w = world (&[("a.txt", "one\ntwo\nthree\n")])
+  unread = called (&w) "edit" "{{\"path\":\"a.txt\",\"ops\":[{{\"op\":\"delete\",\"from\":\"2\"}}]}}"
+  assert! \-> unread.error && unread.text.contains "was not shown to you" \-> "{unread.text}"
+  _r = called (&w) "read" "{{\"path\":\"a.txt\",\"lines\":\"1-2\"}}"
+  beyond = called (&w) "edit" "{{\"path\":\"a.txt\",\"ops\":[{{\"op\":\"delete\",\"from\":\"3\"}}]}}"
+  assert! \-> beyond.error && beyond.text.contains "line 3 of a.txt was not shown" \-> "{beyond.text}"
+  back = called (&w) "edit" "{{\"path\":\"a.txt\",\"ops\":[{{\"op\":\"delete\",\"from\":\"2\",\"to\":\"1\"}}]}}"
+  assert! \-> back.error && back.text.contains "ends before it starts" \-> "{back.text}"
+  (w.files.lock ().expect "lock").insert ("/w/a.txt".to_string ()) (b"one\nTWO\nthree\n".to_vec ())
+  stale = called (&w) "edit" "{{\"path\":\"a.txt\",\"ops\":[{{\"op\":\"delete\",\"from\":\"2\"}}]}}"
+  assert! \-> stale.error && stale.text.starts_with "refused: line 2 changed since you read it" && stale.text.contains "2\tTWO" \-> "{stale.text}"
+  assert_eq! \-> writes (&w) \-> 0
+  -- The refusal showed lines 1-3 as they are now: line 2 now means TWO.
+  again = called (&w) "edit" "{{\"path\":\"a.txt\",\"ops\":[{{\"op\":\"delete\",\"from\":\"2\"}}]}}"
+  assert! \-> !again.error \-> "{again.text}"
+  assert_eq! \-> file (&w) "a.txt" \-> Some ("one\nthree\n".to_string ())
+  (w.files.lock ().expect "lock").insert ("/w/a.txt".to_string ()) (Vec::new ())
+  _r2 = called (&w) "read" "{{\"path\":\"a.txt\",\"lines\":\"1\"}}"
+  emptied = called (&w) "edit" "{{\"path\":\"a.txt\",\"ops\":[{{\"op\":\"delete\",\"from\":\"1\"}}]}}"
+  assert! \-> emptied.error && emptied.text.contains "is empty now" \-> "{emptied.text}"
+
+test "edit with anchors: the reply is no longer than the built-in's; the file is written once"
   w   = world (&[("a.txt", "one\ntwo\nthree\n")])
   ops = "[{{\"op\":\"replace\",\"from\":\"2{MARK}{line_hash "two"}\",\"text\":\"TWO\\nTWO.5\"}}]"
   r   = called (&w) "edit" (&"{{\"path\":\"a.txt\",\"ops\":{ops}}}")
-  assert! \-> !r.error && r.text.contains (&crate::anchor::anchor_of 3 "TWO.5") \-> "{r.text}"
+  assert! \-> !r.error && r.text.contains "@ -2,1 +2,2" \-> "{r.text}"
+  assert! \-> r.text.len () <= "The file /w/a.txt has been updated successfully.".len () \-> "{r.text}"
   assert_eq! \-> file (&w) "a.txt" \-> Some ("one\nTWO\nTWO.5\nthree\n".to_string ())
   assert_eq! \-> writes (&w) \-> 1
+
+test "budgeted: the whole summary, the hunks, or the first line"
+  assert_eq! \-> budgeted ("a: 1 -> 2 lines #x\n@ -1,1 +1,2: 1#aa 2#bb\n".to_string ()) "/a/very/long/path/that/fits/everything" \-> "a: 1 -> 2 lines #x\n@ -1,1 +1,2: 1#aa 2#bb\n"
+  assert_eq! \-> budgeted ("a: 1 -> 2 lines #x\n@ -1,1 +1,2: 1#aa 2#bb\n".to_string ()) "" \-> "a: 1 -> 2 lines #x\n@ -1,1 +1,2\n"
+  assert_eq! \-> budgeted ("a: 1 -> 2 lines #x\n@ -1,1 +1,2: 1#aa 2#bb\n@ -5,1 +6,2: 1#aa 2#bb\n@ -9,1 +9,2: 1#aa 2#bb\n".to_string ()) "" \-> "a: 1 -> 2 lines #x\n"
 
 test "edit: a stale anchor refuses the call and nothing is written"
   w   = world (&[("a.txt", "one\ntwo\nthree\n")])
@@ -434,29 +737,33 @@ test "edit: a stale anchor refuses the call and nothing is written"
   utf = called (&bin) "edit" "{{\"path\":\"b.txt\",\"ops\":[{{\"op\":\"delete\",\"from\":\"1#ab\"}}]}}"
   assert! \-> utf.error && utf.text.contains "not UTF-8" \-> "{utf.text}"
 
-test "write: creates, overwrites only by hash, and refuses a stale hash"
-  w   = world (&[])
+test "write: creates; overwrites what the agent knows, or by hash; refuses a stale hash"
+  w   = world (&[("o.txt", "old\n")])
   new = called (&w) "write" "{{\"path\":\"n.txt\",\"text\":\"a\\nb\\n\"}}"
-  assert! \-> !new.error && new.text.starts_with "created n.txt: 2 lines" \-> "{new.text}"
+  assert_eq! \-> new.text \-> "created n.txt: 2 lines\n"
   again = called (&w) "write" "{{\"path\":\"n.txt\",\"text\":\"c\\n\"}}"
-  assert! \-> again.error && again.text.contains "pass replaces=" \-> "{again.text}"
-  h    = file_hash b"a\nb\n"
-  over = called (&w) "write" (&"{{\"path\":\"n.txt\",\"text\":\"c\\n\",\"replaces\":\"{MARK}{h}\"}}")
-  assert! \-> !over.error && over.text.starts_with "replaced n.txt: 2 -> 1 lines" \-> "{over.text}"
-  stale = called (&w) "write" (&"{{\"path\":\"n.txt\",\"text\":\"d\\n\",\"replaces\":\"{h}\"}}")
+  assert_eq! \-> again.text \-> "replaced n.txt: 2 -> 1 lines\n"
+  unread = called (&w) "write" "{{\"path\":\"o.txt\",\"text\":\"x\\n\"}}"
+  assert! \-> unread.error && unread.text.contains "pass replaces=" \-> "{unread.text}"
+  h    = file_hash b"old\n"
+  over = called (&w) "write" (&"{{\"path\":\"o.txt\",\"text\":\"c\\n\",\"replaces\":\"{MARK}{h}\"}}")
+  assert! \-> !over.error && over.text.starts_with "replaced o.txt: 1 -> 1 lines" \-> "{over.text}"
+  stale = called (&w) "write" (&"{{\"path\":\"o.txt\",\"text\":\"d\\n\",\"replaces\":\"{h}\"}}")
   assert! \-> stale.error && stale.text.contains "changed" \-> "{stale.text}"
   ghost = called (&w) "write" "{{\"path\":\"g.txt\",\"text\":\"\",\"replaces\":\"00000000\"}}"
   assert! \-> ghost.error && ghost.text.contains "does not exist"
   notext = called (&w) "write" "{{\"path\":\"g.txt\"}}"
   assert! \-> notext.error && notext.text.contains "needs text"
   assert_eq! \-> file (&w) "n.txt" \-> Some ("c\n".to_string ())
-  assert_eq! \-> writes (&w) \-> 2
+  assert_eq! \-> writes (&w) \-> 3
 
 test "symbol: show, replace_body and insert_after by name"
   src  = "fn a() {{\n    1\n}}\n\nfn b() {{\n    2\n}}\n"
   w    = world (&[("s.rs", src)])
   show = called (&w) "symbol" "{{\"path\":\"s.rs\",\"name\":\"b\"}}"
-  assert! \-> show.text.starts_with "s.rs fn b lines 5-7\n" && show.text.contains "|    2" \-> "{show.text}"
+  assert! \-> show.text.starts_with "s.rs fn b lines 5-7\n" && show.text.contains "6\t    2" \-> "{show.text}"
+  hashed = called (&w) "symbol" "{{\"path\":\"s.rs\",\"name\":\"b\",\"anchors\":true}}"
+  assert! \-> hashed.text.contains "|    2" \-> "{hashed.text}"
   rep = called (&w) "symbol" "{{\"path\":\"s.rs\",\"name\":\"a\",\"op\":\"replace_body\",\"text\":\"fn a() {{ 9 }}\"}}"
   assert! \-> !rep.error \-> "{rep.text}"
   assert_eq! \-> file (&w) "s.rs" \-> Some ("fn a() {{ 9 }}\n\nfn b() {{\n    2\n}}\n".to_string ())
@@ -464,6 +771,10 @@ test "symbol: show, replace_body and insert_after by name"
   assert! \-> !ins.error \-> "{ins.text}"
   assert! \-> (file (&w) "s.rs").unwrap_or_default ().ends_with "}}\n\nfn c() {{}}\n"
   assert_eq! \-> writes (&w) \-> 2
+
+@cfg test
+parsed : &str -> Value
+parsed text = (serde_json::from_str text).expect "json"
 
 test "symbol refuses an unknown name, an ambiguous one and an unknown op"
   src = "fn a() {{}}\nmod m {{\n    fn a() {{}}\n}}\n"
@@ -477,6 +788,29 @@ test "symbol refuses an unknown name, an ambiguous one and an unknown op"
   picked = called (&w) "symbol" "{{\"path\":\"s.rs\",\"name\":\"a\",\"line\":3}}"
   assert! \-> picked.text.starts_with "s.rs fn a lines 3-3" \-> "{picked.text}"
   assert_eq! \-> writes (&w) \-> 0
+
+@cfg test
+import crate::pdf::Pdf
+
+test "pdf_answer: a note for the pages after the first MAX_PAGES; over the byte limit is refused"
+  many = Pdf {
+    total = 30,
+    pages = ((1..=20).map (\n -> (n, "p{n}"))).collect (),
+  }
+  r = (pdf_answer "a.pdf" 1 25 many).expect "pdf"
+  assert! \-> r.text.starts_with "a.pdf PDF, 30 pages\n[page 1]\np1\n" && r.text.ends_with "\n[more: pages 21-25]" \-> "{r.text}"
+  big = Pdf {
+    total = 1,
+    pages = [(1, "x".repeat (MAX_BYTES + 1))].to_vec (),
+  }
+  assert! \-> ((pdf_answer "b.pdf" 1 1 big).unwrap_err ()).contains "over the" \-> "big"
+
+test "builtin_len: the built-in's bytes, with the empty line after a final newline"
+  lines = (doc_of "a\nbb\n").lines
+  assert_eq! \-> builtin_len (&lines) true 1 9 \-> "1\ta\n2\tbb\n3\t".len ()
+  assert_eq! \-> builtin_len (&lines) false 1 9 \-> "1\ta\n2\tbb".len ()
+  assert_eq! \-> builtin_len (&lines) true 2 2 \-> "2\tbb\n3\t".len ()
+  assert_eq! \-> builtin_len (&lines) true 5 9 \-> 0
 
 -- Property tests over random files: a small deterministic generator (xorshift),
 -- so a failure names its seed and reproduces.
@@ -560,3 +894,70 @@ test "property: any stale anchor refuses the whole call, and nothing is written"
       assert_eq! \-> writes (&w) \-> 0 \-> "seed {seed}"
       assert_eq! \-> file (&w) "r.txt" \-> Some text \-> "seed {seed}"
     seed := next_of s2
+
+-- The built-in Read's answer, formatted the way it formats one (measured on
+-- 310 real answers): `N<TAB>text` lines joined by newlines, at most 2000, the
+-- empty line after a final newline, its warnings for an empty file or an
+-- offset past the end, and its refusal (left at 150 bytes; it is longer) for a
+-- range over the size limit.
+@cfg test
+builtin_answer : &[String] -> bool -> usize -> usize -> String
+builtin_answer lines newline from to =
+  total = lines.len ()
+  last  = (to.min total).min (from + 1999)
+  mut out = ((from..=last).map (\n -> format! \-> "{}\t{}" \-> n \-> lines[n - 1])).collect () : Vec String
+  | last == total && newline = out.push (format! \-> "{}\t" \-> total + 1)
+  text = out.join "\n"
+  | total == 0                = "<system-reminder>Warning: the file exists but the contents are empty.</system-reminder>".to_string ()
+  | from > total              = format! \-> "<system-reminder>Warning: the file exists but is shorter than the provided offset ({}). The file has {} lines.</system-reminder>" \-> from \-> total
+  | text.len () > MAX_BYTES + 12 = "x".repeat 150
+  | _                         = text
+
+-- Files of `count` lines whose widths are drawn below `wide`.
+@cfg test
+master : u64 -> usize -> usize -> Vec String
+master seed count wide =
+  mut s   = seed
+  mut out = Vec::new () : Vec String
+  mut it = (0..count).into_iter ()
+  loop
+    Some _i = it.next () else break
+    s := next_of s
+    out.push ("x".repeat (below s (wide + 1)))
+  out
+
+test "property: read is never larger than the built-in Read, for 1..200000 lines of any width"
+  edges = [1, 2, 9, 10, 11, 99, 100, 101, 999, 1000, 1001, 1999, 2000, 2001, 9999, 10000, 99999, 100000, 199999, 200000].to_vec ()
+  mut seed   = 6148914691236517205 : u64
+  mut checks = 0 : usize
+  mut ws = [0, 8, 80, 400].into_iter ()
+  loop
+    Some wide = ws.next () else break
+    all = master seed 200000 wide
+    mut counts = edges.clone ()
+    mut extra = (0..25).into_iter ()
+    loop
+      Some _e = extra.next () else break
+      seed := next_of seed
+      counts.push (1 + below seed 200000)
+    mut it = counts.into_iter ()
+    loop
+      Some n = it.next () else break
+      lines = &all[0..n]
+      seed := next_of seed
+      a = 1 + below seed n
+      seed := next_of seed
+      ranges = [(1, usize::MAX), ((n.saturating_sub 50).max 1, usize::MAX), (a, a + below seed 3000), (n + 1, n + 5), (a, a)].to_vec ()
+      mut rs = ranges.into_iter ()
+      loop
+        Some r = rs.next () else break
+        mut nl = [true, false].into_iter ()
+        loop
+          Some newline = nl.next () else break
+          (mine, _last) = plain_read lines newline r.0 r.1
+          theirs = builtin_answer lines newline r.0 r.1
+          assert! \-> mine.len () <= theirs.len () \-> "{n} lines, width < {wide}, range {}-{}, newline {newline}: vedit {} B > built-in {} B" \-> r.0 \-> r.1 \-> mine.len () \-> theirs.len ()
+          checks += 1
+  empty = Vec::new () : Vec String
+  assert! \-> (plain_read (&empty) true 1 9).0.len () <= (builtin_answer (&empty) true 1 9).len ()
+  assert! \-> checks > 1000 \-> "{checks}"

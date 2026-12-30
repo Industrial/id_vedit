@@ -108,7 +108,7 @@ test "help, version and a bad command line"
 test "a tool from the command line: stdout and 0, or stderr and 2"
   w = world (&[("a.txt", "one\ntwo\n")])
   r = run (&w) "read a.txt --lines 2"
-  assert! \-> r.0.contains "|two\n" && r.2 == Some 0 \-> "{r.0}"
+  assert! \-> r.0 == "2\ttwo\n" && r.2 == Some 0 \-> "{r.0}"
   no = run (&world (&[])) "read .env"
   assert! \-> no.1.starts_with "vedit: refused by vctx policy" && no.2 == Some 2 \-> "{no.1}"
 
@@ -128,5 +128,5 @@ test "the server answers line by line until stdin ends"
   r = run (&w) "mcp"
   lines = (r.0.lines ()).collect () : Vec (&str)
   assert_eq! \-> lines.len () \-> 2
-  assert! \-> lines[0].contains "\"id\":1" && lines[1].contains "a.txt 1 lines" \-> "{r.0}"
+  assert! \-> lines[0].contains "\"id\":1" && lines[1].contains "1\\tx" \-> "{r.0}"
   assert_eq! \-> r.2 \-> Some 0

@@ -1,0 +1,62 @@
+-- Jupyter notebooks (pure): an `.ipynb` file read as its cells and their
+-- outputs, as text. Images in outputs are named, not sent. A notebook that is
+-- not valid JSON is refused; `read` with `lines` still shows the raw JSON.
+
+import serde_json::Value
+
+-- A notebook string field: a string, or a list of strings to join.
+joined : &Value -> String
+joined v =
+  | v.as_str () is Some s   = s.to_string ()
+  | v.as_array () is Some a = ((a.iter ().filter_map (\x -> x.as_str ())).collect () : Vec (&str)).concat ()
+  | _                       = String::new ()
+
+-- One output as text.
+output_text : &Value -> String
+output_text o =
+  kind = ((o.get "output_type").and_then (\k -> k.as_str ())).unwrap_or ""
+  payload = o.get "data"
+  | kind == "stream"                                                         = joined $ &o["text"]
+  | kind == "error"                                                          = "{joined (&o["ename"])}: {joined (&o["evalue"])}"
+  | (payload.and_then (\d -> d.get "text/plain")).is_some ()                    = joined $ &o["data"]["text/plain"]
+  | (payload.and_then (\d -> d.as_object ())).is_some ()                        = "[{named (payload.and_then (\d -> d.as_object ()))} output]"
+  | _                                                                        = String::new ()
+
+named : Option (&serde_json::Map String Value) -> String
+named m = ((m.map (\d -> d.keys ().cloned ().collect () : Vec String)).unwrap_or_default ()).join ", "
+
+-- The cells of the notebook in `text`, numbered from 1: `[cell N]` (code) or
+-- `[cell N markdown]`, the source, then each output after `[out]`.
+pub notebook_text : &str -> Result String String
+notebook_text text =
+  nb    = ((serde_json::from_str text : Result Value serde_json::Error).map_err (\e -> "not a notebook: {e}"))?
+  cells = ((nb.get "cells").and_then (\c -> c.as_array ())).ok_or ("not a notebook: no cells".to_string ())
+  mut out = String::new ()
+  mut it = (cells?).iter ().enumerate ()
+  loop
+    Some ic = it.next () else break
+    (i, c) = ic
+    kind = ((c.get "cell_type").and_then (\k -> k.as_str ())).unwrap_or "code"
+    | kind == "code" = out.push_str (&"[cell {i + 1}]\n")
+    | _              = out.push_str (&"[cell {i + 1} {kind}]\n")
+    out.push_str (&lined (joined (&c["source"])))
+    outputs = ((c.get "outputs").and_then (\o -> o.as_array ())).cloned ().unwrap_or_default ()
+    mut it2 = outputs.iter ()
+    loop
+      Some o = it2.next () else break
+      shown = output_text o
+      | !shown.is_empty () = out.push_str (&"[out]\n{lined shown}")
+  Ok $ out.trim_end ().to_string ()
+
+lined : String -> String
+lined s =
+  | s.is_empty () || s.ends_with '\n' = s
+  | _                                  = "{s}\n"
+
+test "cells, their kinds, and their outputs as text"
+  nb = "{{\"cells\":[{{\"cell_type\":\"markdown\",\"source\":[\"# Title\\n\",\"text\"]}},{{\"cell_type\":\"code\",\"source\":\"print(1)\",\"outputs\":[{{\"output_type\":\"stream\",\"text\":[\"1\\n\"]}},{{\"output_type\":\"execute_result\",\"data\":{{\"text/plain\":\"2\"}}}},{{\"output_type\":\"display_data\",\"data\":{{\"image/png\":\"AAAA\"}}}},{{\"output_type\":\"error\",\"ename\":\"E\",\"evalue\":\"bad\"}},{{\"output_type\":\"other\"}}]}},{{\"cell_type\":\"raw\",\"source\":7}}]}}"
+  t  = (notebook_text nb).expect "notebook"
+  want = "[cell 1 markdown]\n# Title\ntext\n[cell 2]\nprint(1)\n[out]\n1\n[out]\n2\n[out]\n[image/png output]\n[out]\nE: bad\n[cell 3 raw]"
+  assert_eq! \-> t \-> want
+  assert! \-> (notebook_text "{{").is_err ()
+  assert! \-> (notebook_text "{{\"x\":1}}").is_err ()

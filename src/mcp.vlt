@@ -14,7 +14,7 @@ pub const PROTOCOL : &str = "2025-06-18"
 -- A request line longer than this is refused unread.
 pub const MAX_MESSAGE_BYTES : usize = 16777216
 
-pub const INSTRUCTIONS : &str = "vedit reads and edits files by anchor. read shows each line as N#hh|text; edit takes those anchors (replace, insert_after, delete, several per call, all against the file as read) and refuses the whole call if any anchor is stale, showing fresh ones. write creates a file or overwrites one by its hash. symbol shows, replaces or inserts after a definition by name. Every path goes through the vctx policy. They replace the built-in Read, Edit and Write."
+pub const INSTRUCTIONS : &str = "vedit reads and edits files. read shows lines as N<TAB>text, as the built-in Read does (PDFs as text, notebooks as cells, images as images). edit names lines by those numbers (replace, insert_after, delete, several per call): they mean the lines read showed you, even after other edits; a line that changed since refuses the whole call and the reply shows it now. write creates a file or overwrites one you have read. symbol shows, replaces or inserts after a definition by name. Every path goes through the vctx policy. They replace the built-in Read, Edit and Write."
 
 pair : &str -> Value -> (String, Value)
 pair k v = (k.to_string (), v)
@@ -82,7 +82,9 @@ incoming line =
 pub result_of : &Reply -> Value
 result_of r =
   text = object_of $ [pair "type" (Value::from "text"), pair "text" $ Value::from (r.text.clone ())].to_vec ()
-  mut content = [text].to_vec ()
+  mut content =
+    | r.text.is_empty () && r.image.is_some () = Vec::new ()
+    | _                                       = [text].to_vec ()
   | &r.image is Some (mime, encoded) = content.push (object_of $ [pair "type" (Value::from "image"), pair "data" (Value::from (encoded.clone ())), pair "mimeType" $ Value::from (mime.clone ())].to_vec ())
   object_of $ [pair "content" (Value::Array content), pair "isError" $ Value::Bool r.error].to_vec ()
 
@@ -143,3 +145,9 @@ test "results: text content, an image after it, and the error flag"
   })
   assert_eq! \-> pic["content"][1]["type"] \-> "image"
   assert_eq! \-> pic["content"][1]["mimeType"] \-> "image/png"
+  alone = result_of (&Reply {
+    text = String::new (),
+    error = false,
+    image = Some ("image/png".to_string (), "AAAA".to_string ()),
+  })
+  assert_eq! \-> alone["content"][0]["type"] \-> "image"
