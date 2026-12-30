@@ -74,7 +74,7 @@ test "write, read, edit and symbol from a shell"
 test "the MCP server answers each line and stops at the end of stdin"
   dir = scratch "mcp"
   (std::fs::write (&"{dir}/b.txt") "x\n").ok ()
-  lines = "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{}}}}\n{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":\"read\",\"arguments\":{{\"path\":\"b.txt\"}}}}}}\n{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{{\"name\":\"edit\",\"arguments\":{{\"path\":\"b.txt\",\"ops\":[{{\"op\":\"replace\",\"from\":\"1\",\"text\":\"y\"}}]}}}}}}\n"
+  lines = "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{}}}}\n{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":\"read\",\"arguments\":{{\"path\":\"b.txt\"}}}}}}\n{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{{\"name\":\"edit\",\"arguments\":{{\"path\":\"b.txt\",\"ops\":[{{\"op\":\"replace\",\"from\":\"1\",\"first\":\"x\",\"text\":\"y\"}}]}}}}}}\n"
   m = run (&dir) (&[]) lines
   assert_eq! \-> m.status.code () \-> Some 0
   said = out (&m)

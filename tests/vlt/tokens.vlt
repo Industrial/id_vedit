@@ -123,19 +123,23 @@ builtin_edits path text changes =
 if_insert : &Change -> (usize, usize)
 if_insert c = (c.from, c.to)
 
--- vedit's edit call (input JSON) for the changes, as ops.
-ops_of : &[Change] -> Value
-ops_of changes =
+-- vedit's edit call (input JSON) for the changes, as ops, each with the text
+-- it names: the first and last line of a range (the first alone for one
+-- line), the line an insert follows.
+ops_of : &[&str] -> &[Change] -> Value
+ops_of lines changes =
   mut ops = Vec::new () : Vec Value
   mut it = changes.iter ()
   loop
     Some c = it.next () else break
     from = c.from.to_string ()
     to   = c.to.to_string ()
-    | c.insert           = ops.push (obj ([("op", Value::from "insert_after"), ("at", Value::from from), ("text", Value::from (c.new.clone ()))].to_vec ()))
-    | c.new.is_empty ()  = ops.push (obj ([("op", Value::from "delete"), ("from", Value::from from), ("to", Value::from to)].to_vec ()))
-    | from == to         = ops.push (obj ([("op", Value::from "replace"), ("from", Value::from from), ("text", Value::from (c.new.clone ()))].to_vec ()))
-    | _                  = ops.push (obj ([("op", Value::from "replace"), ("from", Value::from from), ("to", Value::from to), ("text", Value::from (c.new.clone ()))].to_vec ()))
+    first = Value::from (lines[c.from - 1])
+    last  = Value::from (lines[c.to - 1])
+    | c.insert           = ops.push (obj ([("op", Value::from "insert_after"), ("at", Value::from from), ("after", first), ("text", Value::from (c.new.clone ()))].to_vec ()))
+    | c.new.is_empty ()  = ops.push (obj ([("op", Value::from "delete"), ("from", Value::from from), ("to", Value::from to), ("first", first), ("last", last)].to_vec ()))
+    | from == to         = ops.push (obj ([("op", Value::from "replace"), ("from", Value::from from), ("first", first), ("text", Value::from (c.new.clone ()))].to_vec ()))
+    | _                  = ops.push (obj ([("op", Value::from "replace"), ("from", Value::from from), ("to", Value::from to), ("first", first), ("last", last), ("text", Value::from (c.new.clone ()))].to_vec ()))
   Value::Array ops
 
 -- One task, both ways: (vedit bytes, built-in bytes). Also checks the parts on
@@ -148,7 +152,8 @@ measured name fixture changes =
   (std::fs::write (&path) fixture).expect "fixture"
   -- vedit: read, then one edit, in one session.
   read_args = obj ([("path", Value::from (path.clone ()))].to_vec ())
-  edit_args = obj ([("path", Value::from (path.clone ())), ("ops", ops_of changes)].to_vec ())
+  lines     = (fixture.lines ()).collect () : Vec (&str)
+  edit_args = obj ([("path", Value::from (path.clone ())), ("ops", ops_of (&lines) changes)].to_vec ())
   said      = session (&dir) (&[("read", read_args.clone ()), ("edit", edit_args.clone ())].to_vec ())
   mine      = read_args.to_string ().len () + said[0].len () + edit_args.to_string ().len () + said[1].len ()
   -- The built-in: Read, then one Edit per change.

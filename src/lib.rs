@@ -5,6 +5,7 @@
 //! - `src/anchor.vlt`: anchors (`N#hh`), documents, hashes (pure).
 //! - `src/ops.vlt`: edit ops checked against the file and applied (pure).
 //! - `src/seen.vlt`: what each read showed, and where those lines are now (pure, plus the store).
+//! - `src/verify.vlt`: the text each op names, checked against the file (pure).
 //! - `src/pdf.vlt`, `src/notebook.vlt`: PDF text and notebook cells as text (pure).
 //! - `src/span.vlt`: where a definition ends, from vctx's extractor (pure).
 //! - `src/ports.vlt`: the capabilities: files, the path policy, the terminal, what was shown.
@@ -42,7 +43,7 @@ macro_rules! voltaic {
 }
 
 voltaic!(
-    anchor, ops, seen, span, ports, pdf, notebook, tools, mcp, cli, app, live
+    anchor, ops, seen, verify, span, ports, pdf, notebook, tools, mcp, cli, app, live
 );
 
 #[cfg(test)]
