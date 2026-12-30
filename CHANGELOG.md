@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.4 - 2026-12-30
+
+### Fixes and other changes
+
+- fix(edit): take the op shapes models send; a complete op schema (#13) (#14) (0419b4b)
+
 ## 0.1.3 - 2026-12-30
 
 ### Fixes and other changes
