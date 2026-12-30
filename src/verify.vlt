@@ -33,6 +33,8 @@ pub data Mismatch
   = Missing usize String
   -- Op N: lines from..=to (in the file now) are not the text it gave.
   | Differs usize usize usize
+  -- Op N names line L, past the end of a file of T lines.
+  | Beyond usize usize usize
 
 -- One line as given: a final line end is not part of it.
 one_line : &str -> String
@@ -76,17 +78,18 @@ range : &Doc -> &Anchor -> &Anchor -> &Check -> bool -> usize -> Result () Misma
 range doc a b c need i =
   exists  = a.line >= 1 && a.line <= b.line && b.line <= doc.lines.len () && holds doc a && holds doc b
   named   = c.old.is_some () || (c.first.is_some () && (a.line == b.line || c.last.is_some ()))
-  | !exists              = Ok (())
   | need && !named       = Err $ Mismatch::Missing i "first and last (the exact text of lines {a.line} and {b.line} as read), or old"
-  | matches doc a.line b.line c = Ok (())
+  | need && a.line <= b.line && b.line > doc.lines.len () = Err $ Mismatch::Beyond i b.line (doc.lines.len ())
+  | !exists || matches doc a.line b.line c = Ok (())
   | _                    = Err $ Mismatch::Differs i a.line b.line
 
 -- An insert: the text of the line it goes after, given and true.
 after : &Doc -> &Anchor -> &Check -> bool -> usize -> Result () Mismatch
 after doc a c need i =
-  | a.line == 0 || a.line > doc.lines.len () || !(holds doc a)          = Ok (())
+  | a.line == 0                                                         = Ok (())
   | need && c.after.is_none ()                                          = Err $ Mismatch::Missing i "after (the exact text of line {a.line} as read)"
-  | (c.after.as_ref ()).is_none_or (\t -> *t == doc.lines[a.line - 1]) = Ok (())
+  | need && a.line > doc.lines.len ()                                   = Err $ Mismatch::Beyond i a.line (doc.lines.len ())
+  | a.line > doc.lines.len () || !(holds doc a) || (c.after.as_ref ()).is_none_or (\t -> *t == doc.lines[a.line - 1]) = Ok (())
   | _                                                                   = Err $ Mismatch::Differs i a.line a.line
 
 -- One op placed in the file now (`fixed`), against the texts it gave; `asked`
@@ -179,3 +182,5 @@ test "verified: an insert needs the text of the line it goes after"
   assert! \-> matches!(empty_r, Err(Mismatch::Missing(1, _)))
   start = Op::InsertAfter (bare_at 0) ([].to_vec ())
   assert_eq! \-> verified (&d) (&[start.clone ()].to_vec ()) (&[start].to_vec ()) (&texts "[{{}}]") \-> Ok (())
+  assert_eq! \-> verified (&d) (&[ins 5].to_vec ()) (&[ins 5].to_vec ()) (&texts "[{{\"after\":\"b\"}}]") \-> Err (Mismatch::Beyond 1 5 2)
+  assert_eq! \-> verified (&d) (&[rep 2 4].to_vec ()) (&[rep 2 4].to_vec ()) (&texts "[{{\"first\":\"b\",\"last\":\"z\"}}]") \-> Err (Mismatch::Beyond 1 4 2)
