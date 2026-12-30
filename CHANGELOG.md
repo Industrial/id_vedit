@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.3 - 2026-12-30
+
+### Fixes and other changes
+
+- perf(mcp): cut the per-session definitions from 3,433 to 1,610 bytes (#11) (d83c91e)
+
 ## 0.1.2 - 2026-12-30
 
 ### Fixes
