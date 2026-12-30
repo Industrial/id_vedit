@@ -22,6 +22,21 @@ shown refuses the whole call, nothing is written, and the reply shows the
 lines there now (a new view), so the agent can retry without reading again.
 A line no `read` showed is refused.
 
+A number alone could name the wrong line and still land, when the agent
+miscounts on lines that did not change. So every op by line number also names
+the text it expects there: `replace` and `delete` give `first` and `last`, the
+exact text of the range's first and last line (`first` alone for one line), or
+`old`, the whole range; `insert_after` gives `after`, the line it follows. Any
+text that is not the file's there refuses the whole call and shows the lines
+there now. An edit is therefore written only where the file has the named
+text, as with the built-in Edit's `old_string`, and never costs more: `first`
+and `last` are two lines of the range that `old_string` sends whole. A
+property test sends random wrong numbers and checks exactly that.
+
+```json
+{"op": "replace", "from": "12", "to": "14", "first": "fn main() {", "last": "}", "text": "fn main() {}"}
+```
+
 `anchors` gives the hashed form instead, `N#hh|text` under a header with the
 file hash; `edit` takes `N#hh` anchors without any view, which is what the
 command line (one process per call) uses.
@@ -29,7 +44,7 @@ command line (one process per call) uses.
 | Tool | Arguments | What it does |
 |------|-----------|--------------|
 | `read` | `path`, `lines` (`N-M`, `N`, `N-`), `around` (a line), `pages` (PDF), `anchors` | `N<TAB>text` lines, cut at 2000; images (png, jpg, gif, webp) as image content; PDFs as text per page (20 at most); notebooks as cells and outputs |
-| `edit` | `path`, `ops` | `replace {from, to?, text}`, `insert_after {at, text}` (`at` `0`: the start), `delete {from, to?}`; all ops name the file as read, applied together or not at all |
+| `edit` | `path`, `ops` | `replace {from, to?, first, last?, text}` (or `old`), `insert_after {at, after, text}` (`at` `0`: the start), `delete {from, to?, first, last?}`; all ops name the file as read, applied together or not at all |
 | `write` | `path`, `text`, `replaces?` | Creates a file; overwrites one the agent has read (or written) as it is now, or whose hash is `replaces` |
 | `symbol` | `path`, `name`, `op?`, `text?`, `line?`, `anchors?` | `show`, `replace_body` (the whole definition), `insert_after` a definition by name |
 
@@ -94,8 +109,9 @@ A property test (`tools.vlt`) checks `read` against the built-in's answer for
 files of 1 to 200000 lines, line widths up to 400 bytes, and whole, partial,
 single-line, tail and past-the-end ranges: never larger. Where both refuse a
 range as too large for one answer, vedit's refusal is the shorter; that the
-built-in's limit is in tokens and vedit's in bytes (98304) is the one place the
-model is an assumption.
+built-in's limit is in tokens (25,000) and vedit's in bytes (98,304) is the one
+place the model is an assumption: on token-dense text (CJK, base64, minified
+code) the built-in may refuse a range vedit still shows (#4).
 
 ## Development
 

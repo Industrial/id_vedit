@@ -24,6 +24,7 @@ import crate::pdf::pdf_text
 import crate::ports::{AppEnv, Disk, Mind, Policy}
 import crate::seen::{Miss, Seen, bare, resolved, viewed, wrote}
 import crate::span::spans_of
+import crate::verify::{Mismatch, checks_of, verified}
 
 -- What `read` shows at most in one answer, as the built-in Read: 2000 lines.
 pub const MAX_LINES : usize = 2000
@@ -338,6 +339,26 @@ missed label doc hash seen miss =
       seen = Some $ viewed seen from to hash (Arc::new doc.lines),
     })
 
+-- An op that gave no text to check is refused; one whose text is not the
+-- file's there is refused with the lines there now (shown, so a view).
+mismatched : &str -> Doc -> String -> &Seen -> Mismatch -> Result Planned String
+mismatched label doc hash seen m =
+  | m is Mismatch::Missing i what = Err "op {i}: an op by line number gives {what}; nothing written"
+  | m is Mismatch::Differs i a b  = Ok $ refused_now "refused: op {i}: lines {a}-{b} of {label} are not the text you gave; nothing written." doc hash seen a b
+
+-- A refusal and the lines around a..=b as they are now (at most 25), kept as a view.
+refused_now : String -> Doc -> String -> &Seen -> usize -> usize -> Planned
+refused_now head doc hash seen a b =
+  from = (a.saturating_sub CONTEXT).max 1
+  to   = ((b + CONTEXT).min (doc.lines.len ())).min (from + 24)
+  Planned {
+    bytes = None,
+    before = None,
+    text = "{head} Lines {from}-{to} now:\n{joined_plain (&doc.lines) from to}",
+    error = true,
+    seen = Some $ viewed seen from to hash (Arc::new doc.lines),
+  }
+
 pub answer_edit : &str -> &str -> &Value -> Option (Vec u8) -> &Seen -> Result Planned String
 answer_edit label abs args bytes seen =
   ops          = (ops_of ((args.get "ops").unwrap_or (&Value::Null)))?
@@ -347,11 +368,19 @@ answer_edit label abs args bytes seen =
   placed       = resolved seen (&doc) (&hash) (&ops)
   | placed is Err miss = missed label doc hash seen miss
   | placed is Ok fixed =
-    e = (applied (&doc) (&fixed))?
-    reply =
-      | numbers = "{label}: {doc.lines.len ()} -> {e.doc.lines.len ()} lines\n"
-      | _       = budgeted (summary label (&doc) (&e)) abs
-    committed e hash reply seen
+    check = verified (&doc) (&ops) (&fixed) (&checks_of ((args.get "ops").unwrap_or (&Value::Null)))
+    | check is Err m = mismatched label doc hash seen m
+    | _              = done label abs doc hash seen numbers fixed
+
+-- The ops applied and the reply: line counts (by line number), or the
+-- budgeted summary with fresh anchors (by anchor).
+done : &str -> &str -> Doc -> String -> &Seen -> bool -> Vec Op -> Result Planned String
+done label abs doc hash seen numbers fixed =
+  e = (applied (&doc) (&fixed))?
+  reply =
+    | numbers = "{label}: {doc.lines.len ()} -> {e.doc.lines.len ()} lines\n"
+    | _       = budgeted (summary label (&doc) (&e)) abs
+  committed e hash reply seen
 
 committed : Edited -> String -> String -> &Seen -> Result Planned String
 committed e hash reply seen =
@@ -556,14 +585,14 @@ tool_def name about props required =
 
 ops_schema : (String, Value)
 ops_schema =
-  item = serde_json::from_str "{{\"type\":\"object\",\"properties\":{{\"op\":{{\"enum\":[\"replace\",\"insert_after\",\"delete\"]}},\"from\":{{\"type\":\"string\"}},\"to\":{{\"type\":\"string\"}},\"at\":{{\"type\":\"string\"}},\"text\":{{\"type\":\"string\"}}}},\"required\":[\"op\"]}}" : Result Value serde_json::Error
-  m = ([prop "type" "array", prop "description" "applied together, line numbers as read showed them: replace {{from,to?,text}}, insert_after {{at,text}} (at 0: file start), delete {{from,to?}}", ("items".to_string (), item.unwrap_or (Value::Null))].to_vec ().into_iter ()).collect () : Map String Value
+  item = serde_json::from_str "{{\"type\":\"object\",\"properties\":{{\"op\":{{\"enum\":[\"replace\",\"insert_after\",\"delete\"]}},\"from\":{{\"type\":\"string\"}},\"to\":{{\"type\":\"string\"}},\"at\":{{\"type\":\"string\"}},\"text\":{{\"type\":\"string\"}},\"first\":{{\"type\":\"string\"}},\"last\":{{\"type\":\"string\"}},\"old\":{{\"type\":\"string\"}},\"after\":{{\"type\":\"string\"}}}},\"required\":[\"op\"]}}" : Result Value serde_json::Error
+  m = ([prop "type" "array", prop "description" "applied together; line numbers as read showed them, each with the exact text it names: replace {{from,to?,first,last?,text}} (or old: the whole range), insert_after {{at,after,text}} (at 0: file start, no after), delete {{from,to?,first,last?}}", ("items".to_string (), item.unwrap_or (Value::Null))].to_vec ().into_iter ()).collect () : Map String Value
   ("ops".to_string (), Value::Object m)
 
 pub definitions : Vec Value
 definitions =
   read_def   = tool_def "read" "Read a file as N<TAB>text lines (cut at 2000), images as images, PDFs as text (pages), notebooks as cells." ([described "path" "string" "the file", described "lines" "string" "N-M, N or N-", described "around" "string" "a line: 5 lines each side", described "pages" "string" "PDF pages N-M (20 at most)", described "anchors" "boolean" "lines as N#hh|text with a file hash header"].to_vec ()) $ ["path"].to_vec ()
-  edit_def   = tool_def "edit" "Edit lines by the numbers read showed, even after other edits: a line that changed since refuses the whole call (nothing written) and the reply shows it now. N#hh anchors also work." ([described "path" "string" "the file", ops_schema ()].to_vec ()) $ ["path", "ops"].to_vec ()
+  edit_def   = tool_def "edit" "Edit lines by the numbers read showed, even after other edits. Each op names the exact text of its first and last line (first, last; one line: first) or the whole range (old); insert_after names the line it follows (after). Any text that is not the file's there, or a line changed since read, refuses the whole call (nothing written) and the reply shows the lines now. N#hh anchors also work." ([described "path" "string" "the file", ops_schema ()].to_vec ()) $ ["path", "ops"].to_vec ()
   write_def  = tool_def "write" "Create a file, or overwrite one you have read (or whose hash is replaces)." ([described "path" "string" "the file", described "text" "string" "the whole content", described "replaces" "string" "the current file hash"].to_vec ()) $ ["path", "text"].to_vec ()
   symbol_def = tool_def "symbol" "A definition by name (vctx's code index extractor): show it, replace it whole (replace_body), or insert after it." ([described "path" "string" "the file", described "name" "string" "the definition's name", described "op" "string" "show (default), replace_body, insert_after", described "text" "string" "the new definition, or what to insert", described "line" "integer" "its first line, when the name is defined more than once"].to_vec ()) $ ["path", "name"].to_vec ()
   [read_def, edit_def, write_def, symbol_def].to_vec ()
@@ -678,9 +707,9 @@ test "read: a range over the byte limit names the lines that fit"
 test "edit by line numbers: lands on the lines read showed, even after other edits"
   w = world (&[("a.txt", "one\ntwo\nthree\nfour\n")])
   _r = called (&w) "read" "{{\"path\":\"a.txt\"}}"
-  e1 = called (&w) "edit" "{{\"path\":\"a.txt\",\"ops\":[{{\"op\":\"insert_after\",\"at\":\"1\",\"text\":\"one.5\"}}]}}"
+  e1 = called (&w) "edit" "{{\"path\":\"a.txt\",\"ops\":[{{\"op\":\"insert_after\",\"at\":\"1\",\"after\":\"one\",\"text\":\"one.5\"}}]}}"
   assert_eq! \-> e1.text \-> "a.txt: 4 -> 5 lines\n"
-  e2 = called (&w) "edit" "{{\"path\":\"a.txt\",\"ops\":[{{\"op\":\"replace\",\"from\":\"3\",\"to\":\"4\",\"text\":\"THREE-FOUR\"}}]}}"
+  e2 = called (&w) "edit" "{{\"path\":\"a.txt\",\"ops\":[{{\"op\":\"replace\",\"from\":\"3\",\"to\":\"4\",\"first\":\"three\",\"last\":\"four\",\"text\":\"THREE-FOUR\"}}]}}"
   assert! \-> !e2.error \-> "{e2.text}"
   assert_eq! \-> file (&w) "a.txt" \-> Some ("one\none.5\ntwo\nTHREE-FOUR\n".to_string ())
   assert_eq! \-> writes (&w) \-> 2
@@ -699,7 +728,7 @@ test "edit by line numbers: a changed line refuses and shows the lines now; unre
   assert! \-> stale.error && stale.text.starts_with "refused: line 2 changed since you read it" && stale.text.contains "2\tTWO" \-> "{stale.text}"
   assert_eq! \-> writes (&w) \-> 0
   -- The refusal showed lines 1-3 as they are now: line 2 now means TWO.
-  again = called (&w) "edit" "{{\"path\":\"a.txt\",\"ops\":[{{\"op\":\"delete\",\"from\":\"2\"}}]}}"
+  again = called (&w) "edit" "{{\"path\":\"a.txt\",\"ops\":[{{\"op\":\"delete\",\"from\":\"2\",\"first\":\"TWO\"}}]}}"
   assert! \-> !again.error \-> "{again.text}"
   assert_eq! \-> file (&w) "a.txt" \-> Some ("one\nthree\n".to_string ())
   (w.files.lock ().expect "lock").insert ("/w/a.txt".to_string ()) (Vec::new ())
@@ -961,3 +990,66 @@ test "property: read is never larger than the built-in Read, for 1..200000 lines
   empty = Vec::new () : Vec String
   assert! \-> (plain_read (&empty) true 1 9).0.len () <= (builtin_answer (&empty) true 1 9).len ()
   assert! \-> checks > 1000 \-> "{checks}"
+
+test "edit by line number: a miscount or a missing text is refused, never written"
+  w = world (&[("a.txt", "one\ntwo\nthree\n")])
+  _r = called (&w) "edit" "{{\"path\":\"a.txt\",\"ops\":[{{\"op\":\"delete\",\"from\":\"1\"}}]}}"
+  _read = called (&w) "read" "{{\"path\":\"a.txt\"}}"
+  wrong = called (&w) "edit" "{{\"path\":\"a.txt\",\"ops\":[{{\"op\":\"delete\",\"from\":\"2\",\"first\":\"three\"}}]}}"
+  assert! \-> wrong.error && wrong.text.contains "lines 2-2 of a.txt are not the text you gave" && wrong.text.contains "2\ttwo" \-> "{wrong.text}"
+  none = called (&w) "edit" "{{\"path\":\"a.txt\",\"ops\":[{{\"op\":\"replace\",\"from\":\"1\",\"to\":\"2\",\"first\":\"one\",\"text\":\"x\"}}]}}"
+  assert! \-> none.error && none.text.contains "gives first and last" \-> "{none.text}"
+  ins = called (&w) "edit" "{{\"path\":\"a.txt\",\"ops\":[{{\"op\":\"insert_after\",\"at\":\"1\",\"text\":\"x\"}}]}}"
+  assert! \-> ins.error && ins.text.contains "gives after" \-> "{ins.text}"
+  assert_eq! \-> writes (&w) \-> 0
+  old = called (&w) "edit" "{{\"path\":\"a.txt\",\"ops\":[{{\"op\":\"replace\",\"from\":\"2\",\"to\":\"3\",\"old\":\"two\\nthree\",\"text\":\"23\"}}]}}"
+  assert! \-> !old.error \-> "{old.text}"
+  assert_eq! \-> file (&w) "a.txt" \-> Some ("one\n23\n".to_string ())
+
+test "property: a wrong line number never writes unless the file has the named text there"
+  mut seed = 1442695040888963407 : u64
+  mut wrote_somewhere = 0 : usize
+  mut it = (0..400).into_iter ()
+  loop
+    Some round = it.next () else break
+    (doc, s) = random_doc seed
+    n  = doc.lines.len ()
+    a  = 1 + below s n
+    s2 = next_of s
+    b  = a + below s2 ((n - a + 1).min 3)
+    s3 = next_of s2
+    shift = below s3 7
+    text = text_of $ &doc
+    w = world (&[("p.txt", text.as_str ())])
+    _r = called (&w) "read" "{{\"path\":\"p.txt\"}}"
+    -- The agent means a..=b but sends numbers off by shift - 3 (0: right).
+    x = (a + shift).saturating_sub 3
+    y = (b + shift).saturating_sub 3
+    first = (Value::from (doc.lines[a - 1].clone ())).to_string ()
+    last  = (Value::from (doc.lines[b - 1].clone ())).to_string ()
+    old   = (Value::from (doc.lines[(a - 1)..b].join "\n")).to_string ()
+    by_old = round % 2 == 1
+    proof =
+      | by_old = "\"old\":{old}"
+      | _      = "\"first\":{first},\"last\":{last}"
+    r = called (&w) "edit" (&"{{\"path\":\"p.txt\",\"ops\":[{{\"op\":\"replace\",\"from\":\"{x}\",\"to\":\"{y}\",{proof},\"text\":\"NEW\"}}]}}")
+    | writes (&w) == 0 =
+      assert! \-> r.error \-> "seed {seed}"
+      assert_eq! \-> file (&w) "p.txt" \-> Some (text.clone ()) \-> "seed {seed}"
+    | _                =
+      -- Written: lines x..=y held exactly the named text.
+      wrote_somewhere += 1
+      assert! \-> x >= 1 && y <= n && y >= x \-> "seed {seed}"
+      held =
+        | by_old = doc.lines[(x - 1)..y].join "\n" == doc.lines[(a - 1)..b].join "\n"
+        | _      = doc.lines[x - 1] == doc.lines[a - 1] && doc.lines[y - 1] == doc.lines[b - 1]
+      assert! \-> held \-> "seed {seed}: wrote at {x}-{y} for {a}-{b}"
+      mut want = doc.lines.clone ()
+      want.splice ((x - 1)..y) (["NEW".to_string ()].to_vec ())
+      assert_eq! \-> file (&w) "p.txt" \-> Some (text_of (&Doc {
+        lines = want,
+        crlf = false,
+        newline = true,
+      })) \-> "seed {seed}"
+    seed := next_of s3
+  assert! \-> wrote_somewhere > 50 \-> "{wrote_somewhere}"

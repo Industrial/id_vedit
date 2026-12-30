@@ -1,0 +1,181 @@
+-- What an op says its lines are (pure). A line number alone could name the
+-- wrong line and still land (a miscount, on lines that did not change), so an
+-- op by line number carries the text it expects there: `replace` and `delete`
+-- give `first` and `last`, the exact text of the range's first and last line
+-- (`first` alone for one line), or `old`, the whole range; `insert_after` gives
+-- `after`, the exact text of the line it goes after. Any text that is not what
+-- the file has there refuses the whole call. Ops by N#hh anchors may give them
+-- too; they are checked when given.
+--
+-- So an edit is written only where the file has the text the agent named: a
+-- wrong number either refuses or lands on lines that are, by that text, the
+-- ones meant. It is never larger than the built-in Edit's old_string, which is
+-- the whole range: `first` and `last` are two of its lines.
+
+import serde_json::Value
+
+import crate::anchor::{Anchor, Doc, holds}
+import crate::ops::{Op, anchors_of, lines_of_text}
+import crate::seen::bare
+
+-- The texts one op gave.
+@derive Debug Clone PartialEq Eq Default
+pub data Check
+  pub first (Option String)
+  pub last  (Option String)
+  pub old   (Option (Vec String))
+  pub after (Option String)
+
+-- Why an op's lines are not the ones it named.
+@derive Debug Clone PartialEq Eq
+pub data Mismatch
+  -- Op N gave no text to check; what it needs.
+  = Missing usize String
+  -- Op N: lines from..=to (in the file now) are not the text it gave.
+  | Differs usize usize usize
+
+-- One line as given: a final line end is not part of it.
+one_line : &str -> String
+one_line s =
+  t = (s.strip_suffix '\n').unwrap_or s
+  ((t.strip_suffix '\r').unwrap_or t).to_string ()
+
+field : &Value -> &str -> Option String
+field v key = ((v.get key).and_then (\x -> x.as_str ())).map one_line
+
+check_of : &Value -> Check
+check_of item = Check {
+  first = field item "first",
+  last = field item "last",
+  old = ((item.get "old").and_then (\x -> x.as_str ())).map lines_of_text,
+  after = field item "after",
+}
+
+-- The texts of each op in the `ops` argument (an array, or that array as a
+-- JSON string), in order.
+pub checks_of : &Value -> Vec Check
+checks_of v =
+  parsed =
+    | v.as_str () is Some s = (serde_json::from_str s : Result Value serde_json::Error).unwrap_or Value::Null
+    | _                     = v.clone ()
+  ((parsed.as_array ()).map (\a -> (a.iter ().map check_of).collect () : Vec Check)).unwrap_or_default ()
+
+-- Whether lines from..=to (they exist) are what `c` says.
+matches : &Doc -> usize -> usize -> &Check -> bool
+matches doc from to c =
+  lines    = &doc.lines[(from - 1)..to]
+  single   = (c.first.clone ()).filter (\_ -> from == to)
+  last     = (c.last.clone ()).or single
+  old_ok   = (c.old.as_ref ()).is_none_or (\o -> o.as_slice () == lines)
+  first_ok = (c.first.as_ref ()).is_none_or (\f -> *f == lines[0])
+  last_ok  = (last.as_ref ()).is_none_or (\l -> *l == lines[lines.len () - 1])
+  old_ok && first_ok && last_ok
+
+-- A range op: its texts given (when it is by line number) and true.
+range : &Doc -> &Anchor -> &Anchor -> &Check -> bool -> usize -> Result () Mismatch
+range doc a b c need i =
+  exists  = a.line >= 1 && a.line <= b.line && b.line <= doc.lines.len () && holds doc a && holds doc b
+  named   = c.old.is_some () || (c.first.is_some () && (a.line == b.line || c.last.is_some ()))
+  | !exists              = Ok (())
+  | need && !named       = Err $ Mismatch::Missing i "first and last (the exact text of lines {a.line} and {b.line} as read), or old"
+  | matches doc a.line b.line c = Ok (())
+  | _                    = Err $ Mismatch::Differs i a.line b.line
+
+-- An insert: the text of the line it goes after, given and true.
+after : &Doc -> &Anchor -> &Check -> bool -> usize -> Result () Mismatch
+after doc a c need i =
+  | a.line == 0 || a.line > doc.lines.len () || !(holds doc a)          = Ok (())
+  | need && c.after.is_none ()                                          = Err $ Mismatch::Missing i "after (the exact text of line {a.line} as read)"
+  | (c.after.as_ref ()).is_none_or (\t -> *t == doc.lines[a.line - 1]) = Ok (())
+  | _                                                                   = Err $ Mismatch::Differs i a.line a.line
+
+-- One op placed in the file now (`fixed`), against the texts it gave; `asked`
+-- is the op as sent, which says whether it was by line number.
+one : &Doc -> &Op -> &Op -> &Check -> usize -> Result () Mismatch
+one doc asked fixed c i =
+  need = (anchors_of asked).iter ().any bare
+  ends = anchors_of fixed
+  | ends.len () == 1 = after doc (&ends[0]) c need i
+  | _                = range doc (&ends[0]) (&ends[1]) c need i
+
+-- Every op's texts, or the first that is missing or wrong.
+pub verified : &Doc -> &[Op] -> &[Op] -> &[Check] -> Result () Mismatch
+verified doc asked fixed checks =
+  mut bad = None : Option Mismatch
+  mut it = (0..fixed.len ()).into_iter ()
+  loop
+    Some i = it.next () else break
+    c = (checks.get i).cloned ().unwrap_or_default ()
+    | bad.is_none () = bad := (one doc (&asked[i]) (&fixed[i]) (&c) (i + 1)).err ()
+  bad.map_or (Ok (())) Err
+
+@cfg test
+import crate::anchor::{anchor_of, doc_of, parse_anchor}
+
+@cfg test
+bare_at : usize -> Anchor
+bare_at n = Anchor {
+  line = n,
+  hash = String::new (),
+}
+
+@cfg test
+hashed : &Doc -> usize -> Anchor
+hashed doc n = (parse_anchor (&anchor_of n (&doc.lines[n - 1]))).expect "anchor"
+
+@cfg test
+rep : usize -> usize -> Op
+rep x y = Op::Replace (bare_at x) (bare_at y) ([].to_vec ())
+
+@cfg test
+fix : &Doc -> usize -> usize -> Op
+fix d x y = Op::Replace (hashed d x) (hashed d y) ([].to_vec ())
+
+@cfg test
+ins : usize -> Op
+ins x = Op::InsertAfter (bare_at x) ([].to_vec ())
+
+@cfg test
+at : &Doc -> usize -> Op
+at d x = Op::InsertAfter (hashed d x) ([].to_vec ())
+
+@cfg test
+texts : &str -> Vec Check
+texts json = checks_of (&(serde_json::from_str json).expect "json")
+
+test "checks: first and last, old, after; a final line end is not part of a line"
+  cs = texts "[{{\"first\":\"a\\n\",\"last\":\"c\"}},{{\"old\":\"a\\nb\"}},{{\"after\":\"x\\r\\n\"}},{{}}]"
+  assert_eq! \-> cs[0].first \-> Some ("a".to_string ())
+  assert_eq! \-> cs[1].old \-> Some (["a".to_string (), "b".to_string ()].to_vec ())
+  assert_eq! \-> cs[2].after \-> Some ("x".to_string ())
+  assert_eq! \-> cs[3] \-> Check::default ()
+  assert_eq! \-> (checks_of (&Value::from "[{{\"first\":\"q\"}}]"))[0].first \-> Some ("q".to_string ())
+  assert! \-> (checks_of (&Value::from "nope")).is_empty ()
+
+test "verified: by line number the texts are needed and must be true; by anchor they are optional"
+  d  = doc_of "a\nb\nc\n"
+  ok = texts "[{{\"first\":\"a\",\"last\":\"c\"}}]"
+  assert_eq! \-> verified (&d) (&[rep 1 3].to_vec ()) (&[fix (&d) 1 3].to_vec ()) (&ok) \-> Ok (())
+  wrong = texts "[{{\"first\":\"a\",\"last\":\"b\"}}]"
+  assert_eq! \-> verified (&d) (&[rep 1 3].to_vec ()) (&[fix (&d) 1 3].to_vec ()) (&wrong) \-> Err (Mismatch::Differs 1 1 3)
+  one_line_ok = texts "[{{\"first\":\"b\"}}]"
+  assert_eq! \-> verified (&d) (&[rep 2 2].to_vec ()) (&[fix (&d) 2 2].to_vec ()) (&one_line_ok) \-> Ok (())
+  half = texts "[{{\"first\":\"a\"}}]"
+  half_r = verified (&d) (&[rep 1 3].to_vec ()) (&[fix (&d) 1 3].to_vec ()) (&half)
+  assert! \-> matches!(half_r, Err(Mismatch::Missing(1, _)))
+  old = texts "[{{\"old\":\"b\\nc\"}}]"
+  assert_eq! \-> verified (&d) (&[rep 2 3].to_vec ()) (&[fix (&d) 2 3].to_vec ()) (&old) \-> Ok (())
+  badold = texts "[{{\"old\":\"b\\nX\"}}]"
+  assert_eq! \-> verified (&d) (&[rep 2 3].to_vec ()) (&[fix (&d) 2 3].to_vec ()) (&badold) \-> Err (Mismatch::Differs 1 2 3)
+  none = Vec::new () : Vec Check
+  assert_eq! \-> verified (&d) (&[fix (&d) 1 3].to_vec ()) (&[fix (&d) 1 3].to_vec ()) (&none) \-> Ok (())
+  assert_eq! \-> verified (&d) (&[fix (&d) 3 1].to_vec ()) (&[fix (&d) 3 1].to_vec ()) (&none) \-> Ok (())
+
+test "verified: an insert needs the text of the line it goes after"
+  d   = doc_of "a\nb\n"
+  assert_eq! \-> verified (&d) (&[ins 2].to_vec ()) (&[at (&d) 2].to_vec ()) (&texts "[{{\"after\":\"b\"}}]") \-> Ok (())
+  assert_eq! \-> verified (&d) (&[ins 2].to_vec ()) (&[at (&d) 2].to_vec ()) (&texts "[{{\"after\":\"a\"}}]") \-> Err (Mismatch::Differs 1 2 2)
+  empty_r = verified (&d) (&[ins 2].to_vec ()) (&[at (&d) 2].to_vec ()) (&texts "[{{}}]")
+  assert! \-> matches!(empty_r, Err(Mismatch::Missing(1, _)))
+  start = Op::InsertAfter (bare_at 0) ([].to_vec ())
+  assert_eq! \-> verified (&d) (&[start.clone ()].to_vec ()) (&[start].to_vec ()) (&texts "[{{}}]") \-> Ok (())
