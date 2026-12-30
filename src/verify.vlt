@@ -15,7 +15,7 @@
 import serde_json::Value
 
 import crate::anchor::{Anchor, Doc, holds}
-import crate::ops::{Op, anchors_of, lines_of_text}
+import crate::ops::{Op, anchors_of, lines_of_text, normal_ops}
 import crate::seen::bare
 
 -- The texts one op gave.
@@ -57,9 +57,7 @@ check_of item = Check {
 -- JSON string), in order.
 pub checks_of : &Value -> Vec Check
 checks_of v =
-  parsed =
-    | v.as_str () is Some s = (serde_json::from_str s : Result Value serde_json::Error).unwrap_or Value::Null
-    | _                     = v.clone ()
+  parsed = normal_ops v
   ((parsed.as_array ()).map (\a -> (a.iter ().map check_of).collect () : Vec Check)).unwrap_or_default ()
 
 -- Whether lines from..=to (they exist) are what `c` says.

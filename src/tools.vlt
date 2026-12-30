@@ -61,7 +61,7 @@ err_reply text = Reply {
 }
 
 pub str_arg : &Value -> &str -> Option String
-str_arg args key = ((args.get key).and_then (\v -> v.as_str ())).map (\s -> s.to_string ())
+str_arg args key = (args.get key).and_then (\v -> ((v.as_str ()).map (\s -> s.to_string ())).or ((v.as_u64 ()).map (\n -> n.to_string ())))
 
 -- A switch: true, or the string "true".
 pub flag : &Value -> &str -> bool
@@ -452,7 +452,7 @@ answer_symbol label path args bytes seen =
   (text, hash) = (text_for_edit label bytes)?
   doc          = doc_of $ &text
   spans        = spans_of path (&doc) (&name)
-  line         = (args.get "line").and_then (\v -> v.as_u64 ())
+  line         = (args.get "line").and_then (\v -> (v.as_u64 ()).or (((v.as_str ()).and_then (\s -> (s.trim ()).parse ().ok ()))))
   picked       = (spans.iter ().filter (\s -> line.is_none_or (\l -> Some s.from == (usize::try_from l).ok ()))).cloned ().collect () : Vec crate::span::Span
   | spans.is_empty ()  = Err "no definition named {name} in {label}"
   | picked.is_empty () = Err "no definition named {name} starts at line {line.unwrap_or 0} in {label}: it starts at {starts (&spans)}"
@@ -601,11 +601,15 @@ typed : &str -> &str -> (String, Value)
 typed name kind = (name.to_string (), Value::Object (([prop "type" kind].to_vec ().into_iter ()).collect ()))
 
 -- The definitions are sent once per session and cached, so every byte is paid
--- for in each session: they say only what a model needs to call them right. The
--- fields of an op are in the edit description, not repeated as a schema.
+-- for in each session; but a first call that guesses a shape costs far more,
+-- so the op schema is complete (an op as `{"type":"object"}` alone was sent
+-- as `"from": 13` and `{"replace":{...}}`, and refused, 96 calls in 130).
 ops_schema : (String, Value)
 ops_schema =
-  m = ([prop "type" "array", ("items".to_string (), serde_json::json!({ "type": "object" }))].to_vec ().into_iter ()).collect () : Map String Value
+  line = serde_json::json!({ "type": ["integer", "string"] })
+  text = serde_json::json!({ "type": "string" })
+  item = serde_json::json!({ "type": "object", "properties": { "op": { "enum": ["replace", "insert_after", "delete"] }, "from": line, "to": line, "at": line, "first": text, "last": text, "old": text, "after": text, "text": text }, "required": ["op"] })
+  m = ([prop "type" "array", ("items".to_string (), item)].to_vec ().into_iter ()).collect () : Map String Value
   ("ops".to_string (), Value::Object m)
 
 op_enum : (String, Value)
@@ -1108,3 +1112,26 @@ test "edit after the file changed outside: numbers from a search after the chang
   s = called (&w) "edit" "{{\"path\":\"a.txt\",\"ops\":[{{\"op\":\"replace\",\"from\":\"3\",\"first\":\"c\",\"text\":\"C\"}}]}}"
   assert! \-> !s.error \-> "{s.text}"
   assert_eq! \-> file (&w) "a.txt" \-> Some ("Z\na\nB\nC\n".to_string ())
+
+test "every edit call refused in the replay after #11 is taken now, and writes (tests/data/replay-shapes.jsonl: its shapes and line numbers, with the texts made up)"
+  body = ((1..=300).map (\n -> "line {n}\n")).collect () : String
+  shapes = (std::fs::read_to_string (concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/replay-shapes.jsonl"))).expect "replay shapes"
+  mut count = 0 : usize
+  mut it = shapes.lines ()
+  loop
+    Some line = it.next () else break
+    w = world (&[("p.txt", body.as_str ())])
+    call = (serde_json::from_str line : Result Value serde_json::Error).expect "json"
+    args = serde_json::json!({ "path": "p.txt", "ops": call["ops"] })
+    r = called (&w) "edit" (&args.to_string ())
+    assert! \-> !r.error \-> "{line}: {r.text}"
+    assert! \-> file (&w) "p.txt" != Some (body.clone ()) \-> "{line}"
+    count += 1
+  assert_eq! \-> count \-> 96
+
+test "line numbers as JSON numbers in read and symbol too"
+  w = world (&[("a.txt", "one\ntwo\nthree\n"), ("s.rs", "fn a() {{}}\nfn a() {{}}\n")])
+  r = called (&w) "read" "{{\"path\":\"a.txt\",\"lines\":2}}"
+  assert_eq! \-> r.text \-> "2\ttwo".to_string ()
+  s = called (&w) "symbol" "{{\"path\":\"s.rs\",\"name\":\"a\",\"line\":\"2\"}}"
+  assert! \-> !s.error && s.text.contains "lines 2-2" \-> "{s.text}"

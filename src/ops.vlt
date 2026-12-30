@@ -6,7 +6,7 @@
 -- the whole call, and the refusal shows the lines around each stale anchor
 -- with fresh anchors, so the agent can retry without reading the file again.
 
-import serde_json::Value
+import serde_json::{Map, Value}
 
 import crate::anchor::{Anchor, Doc, MARK, anchor_of, file_hash, found_at, holds, parse_anchor, shown, shown_range, text_of}
 
@@ -36,6 +36,53 @@ anchor_field : &Value -> &str -> usize -> Result Anchor String
 anchor_field v key i =
   spelled = ((field v key).ok_or "op {i}: needs {key}")?
   parse_anchor $ &spelled
+
+-- The shapes models send for an op, read as one: line numbers as JSON numbers
+-- or strings; the op named by `op`, by `type`, or as a key holding the fields
+-- (`{"replace":{"from":3,...}}`), `true`, or the first line (`{"replace":3,...}`).
+is_kind : &str -> bool
+is_kind s = s == "replace" || s == "insert_after" || s == "delete"
+
+kind_of : &Map String Value -> Option String
+kind_of m =
+  op    = ((m.get "op").and_then (\x -> x.as_str ())).map (\s -> s.to_string ())
+  typed = ((m.get "type").and_then (\x -> x.as_str ())).filter (\s -> is_kind s)
+  named = ["replace", "insert_after", "delete"].into_iter ().find (\k -> m.contains_key (*k))
+  op.or ((typed.or named).map (\s -> s.to_string ()))
+
+-- A line number as given: a JSON number is that line; anything else is kept.
+positioned : &str -> &Value -> Value
+positioned key x =
+  | (key == "from" || key == "to" || key == "at") && x.as_u64 ().is_some () = Value::from (((x.as_u64 ()).unwrap_or 0).to_string ())
+  | _                                                                       = x.clone ()
+
+normal_map : &Map String Value -> Map String Value
+normal_map m =
+  kind   = kind_of m
+  nested = (kind.as_ref ()).and_then (\k -> m.get (k.as_str ()))
+  inner  = ((nested.and_then (\x -> x.as_object ())).cloned ()).unwrap_or_default ()
+  at_key =
+    | kind.as_deref () == Some "insert_after" = "at"
+    | _                                       = "from"
+  first  = ((nested.filter (\x -> x.is_u64 ())).filter (\_ -> !(m.contains_key at_key))).map (\n -> (at_key.to_string (), n.clone ()))
+  named  = kind.map (\k -> ("op".to_string (), Value::from k))
+  pairs  = ((((m.iter ()).chain (inner.iter ())).map (\kv -> (kv.0.clone (), kv.1.clone ()))).chain first).chain named
+  (pairs.map (\kv -> (kv.0.clone (), positioned (&kv.0) (&kv.1)))).collect ()
+
+normal_op : &Value -> Value
+normal_op v =
+  | v.as_object () is Some m = Value::Object (normal_map m)
+  | _                        = v.clone ()
+
+-- The `ops` argument (an array, or that array as a JSON string) with every op
+-- in the one shape `op_of` reads; anything else is kept as it is.
+pub normal_ops : &Value -> Value
+normal_ops v =
+  parsed =
+    | v.as_str () is Some s = (serde_json::from_str s : Result Value serde_json::Error).unwrap_or (v.clone ())
+    | _                     = v.clone ()
+  | parsed.as_array () is Some a = Value::Array ((a.iter ().map normal_op).collect ())
+  | _                            = parsed
 
 -- One op: `{"op":"replace","from":"N#hh","to":"M#hh","text":"..."}` (`to`
 -- defaults to `from`), `{"op":"insert_after","at":"N#hh","text":"..."}`
@@ -67,7 +114,8 @@ ops_of v =
   parsed =
     | v.as_str () is Some s = ((serde_json::from_str s).map_err (\e -> "ops: {e}"))?
     | _                     = v.clone ()
-  list = ((parsed.as_array ()).ok_or ("ops is an array of ops".to_string ()))?
+  normal = normal_ops $ &parsed
+  list = ((normal.as_array ()).ok_or ("ops is an array of ops".to_string ()))?
   | list.is_empty () = Err $ "ops is empty: nothing to do".to_string ()
   | _                =
     mut out = Vec::new () : Vec Op
@@ -309,3 +357,15 @@ test "text arguments: empty is no lines, a final newline ends the last line"
   assert_eq! \-> lines_of_text "" \-> Vec::new () : Vec String
   assert_eq! \-> lines_of_text "\n" \-> [String::new ()].to_vec ()
   assert_eq! \-> lines_of_text "a\r\nb\n" \-> ["a".to_string (), "b".to_string ()].to_vec ()
+
+test "an op in the shapes models send: numbers, op as type or as a key, the key holding the fields, true or the first line"
+  want = ops "[{{\"op\":\"replace\",\"from\":\"3\",\"to\":\"4\",\"text\":\"x\"}}]"
+  mut it = ["[{{\"op\":\"replace\",\"from\":3,\"to\":4,\"text\":\"x\"}}]", "[{{\"replace\":{{\"from\":3,\"to\":\"4\",\"text\":\"x\"}}}}]", "[{{\"type\":\"replace\",\"from\":3,\"to\":4,\"text\":\"x\"}}]", "[{{\"replace\":true,\"from\":3,\"to\":4,\"text\":\"x\"}}]", "[{{\"replace\":{{}},\"from\":3,\"to\":4,\"text\":\"x\"}}]", "[{{\"replace\":3,\"to\":4,\"text\":\"x\"}}]", "[{{\"replace\":{{\"from\":3,\"to\":4,\"text\":\"x\"}},\"op\":\"replace\",\"from\":3,\"to\":4,\"text\":\"x\"}}]"].into_iter ()
+  loop
+    Some json = it.next () else break
+    assert_eq! \-> ops json \-> want \-> "{json}"
+  assert_eq! \-> ops "[{{\"insert_after\":2,\"text\":\"x\"}}]" \-> ops "[{{\"op\":\"insert_after\",\"at\":\"2\",\"text\":\"x\"}}]"
+  assert_eq! \-> ops "[{{\"delete\":{{\"from\":2}}}}]" \-> ops "[{{\"op\":\"delete\",\"from\":\"2\"}}]"
+  assert_eq! \-> ops "[{{\"op\":\"replace\",\"from\":\"3#ab\",\"text\":\"x\"}}]" \-> ops "[{{\"replace\":{{\"from\":\"3#ab\",\"text\":\"x\"}}}}]"
+  assert_eq! \-> normal_ops (&Value::from 7) \-> Value::from 7
+  assert_eq! \-> normal_ops (&Value::from "[1]") \-> serde_json::json!([1])
