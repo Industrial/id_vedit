@@ -7,6 +7,8 @@ import std::sync::Arc
 
 import id_effect::{Effect, HCons, HNil, Never, caps}
 
+import crate::seen::Seen
+
 -- Files: the bytes of a file (None: there is none), and a whole-file write.
 -- `before` is the hash (anchor::file_hash) the file had when it was read, or
 -- None for a file that must not exist yet; a write whose file has changed
@@ -28,6 +30,12 @@ pub class Terminal
   warn : &Self -> String -> Effect () Never
   exit : &Self -> u8 -> Effect () Never
 
+-- What the agent has been shown of each file (seen.vlt), by resolved path,
+-- for as long as the process runs.
+pub class Memory
+  recall : &Self -> String -> Effect Seen Never
+  keep : &Self -> String -> Seen -> Effect () Never
+
 @derive Clone
 pub newtype Disk = Disk
   pub inner (Arc (dyn Files + Send + Sync))
@@ -40,7 +48,11 @@ pub newtype Policy = Policy
 pub newtype Console = Console
   pub inner (Arc (dyn Terminal + Send + Sync))
 
-pub type AppEnv = caps!(Disk, Policy, Console)
+@derive Clone
+pub newtype Mind = Mind
+  pub inner (Arc (dyn Memory + Send + Sync))
 
-pub env : Disk -> Policy -> Console -> AppEnv
-env disk policy console = HCons (Arc::new disk) (HCons (Arc::new policy) (HCons (Arc::new console) HNil))
+pub type AppEnv = caps!(Disk, Policy, Console, Mind)
+
+pub env : Disk -> Policy -> Console -> Mind -> AppEnv
+env disk policy console mind = HCons (Arc::new disk) (HCons (Arc::new policy) (HCons (Arc::new console) (HCons (Arc::new mind) HNil)))

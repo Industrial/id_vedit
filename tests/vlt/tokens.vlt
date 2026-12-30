@@ -3,19 +3,21 @@
 -- Edit would do it, counting the bytes an agent sends and gets back: the tool
 -- inputs as JSON, and the result text.
 --
--- vedit's side is the real binary. The built-in side is modelled: Read answers
--- `cat -n` lines (`%6d<TAB>text`), Edit takes `file_path`, `old_string` (the
+-- vedit's side is the real binary, one MCP session (read, then edit by the line
+-- numbers read showed). The built-in side is modelled on 310 real answers: Read
+-- answers `N<TAB>text` lines joined by newlines, plus the empty line after a
+-- final newline; Edit takes `file_path`, `old_string` (the
 -- replaced lines, widened by a line at a time until unique, as Edit demands)
 -- and `new_string`, and answers "The file PATH has been updated successfully.".
--- Read's appended reminder text is left out, which favours the built-in.
+-- Edit's "(file state is current ...)" suffix is left out, which favours the built-in.
 --
 -- Run with `cargo test --test suite tokens -- --nocapture` to see the table.
 
-import std::process::Command
+import std::io::Write
+import std::process::{Command, Stdio}
 
 import serde_json::{Map, Value}
 
-import id_vedit::anchor::anchor_of
 
 const BIN : &str = env! \-> "CARGO_BIN_EXE_vedit"
 
@@ -35,24 +37,46 @@ scratch =
   (std::fs::create_dir_all $ &dir).ok ()
   dir.to_string_lossy ().to_string ()
 
-vedit : &str -> &[&str] -> String
-vedit dir args =
-  mut c = Command::new BIN
-  c.args args
-  c.current_dir dir
-  c.env "HOME" dir
-  c.env "XDG_CONFIG_HOME" (&"{dir}/.config")
-  c.env "VCTX_AUDIT" (&"{dir}/audit.jsonl")
-  o = (c.output ()).expect "vedit runs"
-  assert! \-> o.status.success () \-> "{String::from_utf8_lossy (&o.stderr)}"
-  (String::from_utf8_lossy (&o.stdout)).into_owned ()
+session : &str -> &[(&str, Value)] -> Vec String
+session dir calls =
+  mut input = String::new ()
+  mut it = calls.iter ().enumerate ()
+  loop
+    Some ic = it.next () else break
+    (i, c) = ic
+    params = obj ([("name", Value::from c.0), ("arguments", c.1.clone ())].to_vec ())
+    input.push_str (&"{obj ([("jsonrpc", Value::from "2.0"), ("id", Value::from i), ("method", Value::from "tools/call"), ("params", params)].to_vec ())}\n")
+  mut cmd = Command::new BIN
+  cmd.current_dir dir
+  cmd.env "HOME" dir
+  cmd.env "XDG_CONFIG_HOME" (&"{dir}/.config")
+  cmd.env "VCTX_AUDIT" (&"{dir}/audit.jsonl")
+  cmd.stdin (Stdio::piped ())
+  cmd.stdout (Stdio::piped ())
+  mut child = (cmd.spawn ()).expect "vedit runs"
+  mut sink = (child.stdin.take ()).expect "stdin"
+  (sink.write_all (input.as_bytes ())).expect "stdin written"
+  drop sink
+  o = (child.wait_with_output ()).expect "vedit exits"
+  said = (String::from_utf8_lossy (&o.stdout)).into_owned ()
+  ((said.lines ().map answer_text)).collect ()
+
+-- The text of one tools/call answer; an error answer fails the test.
+answer_text : &str -> String
+answer_text line =
+  v = (serde_json::from_str line : Result Value serde_json::Error).expect "json"
+  assert_eq! \-> v["result"]["isError"] \-> false \-> "{line}"
+  (v["result"]["content"][0]["text"].as_str ().unwrap_or "").to_string ()
 
 obj : Vec (&str, Value) -> Value
 obj pairs = Value::Object ((pairs.into_iter ().map (\p -> (p.0.to_string (), p.1))).collect () : Map String Value)
 
 -- The built-in Read's answer for a text.
-cat_n : &str -> String
-cat_n text = ((text.lines ().enumerate ()).map (\il -> format! \-> "{:>6}\t{}\n" \-> il.0 + 1 \-> il.1)).collect ()
+builtin_read : &str -> String
+builtin_read text =
+  mut lines = ((text.lines ().enumerate ()).map (\il -> format! \-> "{}\t{}" \-> il.0 + 1 \-> il.1)).collect () : Vec String
+  | text.ends_with '\n' = lines.push (format! \-> "{}\t" \-> text.lines ().count () + 1)
+  lines.join "\n"
 
 -- Lines `a..=b` of `lines`, joined.
 joined : &[&str] -> usize -> usize -> String
@@ -100,38 +124,41 @@ if_insert : &Change -> (usize, usize)
 if_insert c = (c.from, c.to)
 
 -- vedit's edit call (input JSON) for the changes, as ops.
-ops_of : &[&str] -> &[Change] -> Value
-ops_of lines changes =
+ops_of : &[Change] -> Value
+ops_of changes =
   mut ops = Vec::new () : Vec Value
   mut it = changes.iter ()
   loop
     Some c = it.next () else break
-    from = anchor_of c.from (lines[c.from - 1])
-    to   = anchor_of c.to (lines[c.to - 1])
+    from = c.from.to_string ()
+    to   = c.to.to_string ()
     | c.insert           = ops.push (obj ([("op", Value::from "insert_after"), ("at", Value::from from), ("text", Value::from (c.new.clone ()))].to_vec ()))
     | c.new.is_empty ()  = ops.push (obj ([("op", Value::from "delete"), ("from", Value::from from), ("to", Value::from to)].to_vec ()))
     | from == to         = ops.push (obj ([("op", Value::from "replace"), ("from", Value::from from), ("text", Value::from (c.new.clone ()))].to_vec ()))
     | _                  = ops.push (obj ([("op", Value::from "replace"), ("from", Value::from from), ("to", Value::from to), ("text", Value::from (c.new.clone ()))].to_vec ()))
   Value::Array ops
 
--- One task, both ways: (vedit bytes, built-in bytes).
+-- One task, both ways: (vedit bytes, built-in bytes). Also checks the parts on
+-- their own: vedit's read answer is no larger than Read's, and its edit reply
+-- no larger than Edit's.
 measured : &str -> &str -> &[Change] -> (usize, usize)
 measured name fixture changes =
   dir  = scratch ()
   path = "{dir}/{name}.vlt"
   (std::fs::write (&path) fixture).expect "fixture"
-  lines = (fixture.lines ()).collect () : Vec (&str)
-  -- vedit: read, then one edit.
-  read_req   = (obj ([("path", Value::from (path.clone ()))].to_vec ())).to_string ()
-  read_reply = vedit (&dir) (&["read", &path])
-  ops        = (ops_of (&lines) changes).to_string ()
-  edit_req   = (obj ([("path", Value::from (path.clone ())), ("ops", ops_of (&lines) changes)].to_vec ())).to_string ()
-  edit_reply = vedit (&dir) (&["edit", &path, &ops])
-  mine       = read_req.len () + read_reply.len () + edit_req.len () + edit_reply.len ()
+  -- vedit: read, then one edit, in one session.
+  read_args = obj ([("path", Value::from (path.clone ()))].to_vec ())
+  edit_args = obj ([("path", Value::from (path.clone ())), ("ops", ops_of changes)].to_vec ())
+  said      = session (&dir) (&[("read", read_args.clone ()), ("edit", edit_args.clone ())].to_vec ())
+  mine      = read_args.to_string ().len () + said[0].len () + edit_args.to_string ().len () + said[1].len ()
   -- The built-in: Read, then one Edit per change.
-  b_read = (obj ([("file_path", Value::from (path.clone ()))].to_vec ())).to_string ().len () + (cat_n fixture).len ()
+  b_read_reply = builtin_read fixture
+  b_edit_reply = "The file {path} has been updated successfully."
+  b_read = (obj ([("file_path", Value::from (path.clone ()))].to_vec ())).to_string ().len () + b_read_reply.len ()
   theirs = b_read + builtin_edits (&path) fixture changes
-  println! \-> "{name:<22} vedit {mine:>6} B   built-in {theirs:>6} B   ({} %)" \-> mine * 100 / theirs
+  println! \-> "{name:<22} vedit {mine:>6} B   built-in {theirs:>6} B   ({} %)   read {} vs {} B   edit reply {} vs {} B" \-> mine * 100 / theirs \-> said[0].len () \-> b_read_reply.len () \-> said[1].len () \-> b_edit_reply.len ()
+  assert! \-> said[0].len () <= b_read_reply.len () \-> "{name}: read {} B > {} B" \-> said[0].len () \-> b_read_reply.len ()
+  assert! \-> said[1].len () <= b_edit_reply.len () \-> "{name}: edit reply {} B > {} B" \-> said[1].len () \-> b_edit_reply.len ()
   (mine, theirs)
 
 line_of : &str -> &str -> usize

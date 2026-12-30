@@ -8,7 +8,8 @@ import std::sync::{Arc, Mutex, PoisonError}
 import id_effect::{Effect, Layer, Never, fail, run_test, succeed, suspend, sync}
 
 import crate::anchor::file_hash
-import crate::ports::{AppEnv, Console, Disk, Files, Guard, Policy, Terminal, env}
+import crate::ports::{AppEnv, Console, Disk, Files, Guard, Mind, Policy, Terminal, env}
+import crate::seen::{Store, store}
 
 pub type Shared a = Arc (Mutex a)
 
@@ -109,6 +110,7 @@ pub data World
   pub out    (Shared String)
   pub err    (Shared String)
   pub code   (Shared (Option u8))
+  pub seen   Store
 
 pub world : &[(&str, &str)] -> World
 world files = World {
@@ -119,6 +121,7 @@ world files = World {
   out = Arc::new $ Mutex::new $ String::new (),
   err = Arc::new $ Mutex::new $ String::new (),
   code = Arc::new $ Mutex::new None,
+  seen = store (),
 }
 
 -- The same world with stdin: `lines` for the server, `input` read whole.
@@ -145,6 +148,8 @@ layer_of w = Layer::succeed $ env (Disk {
     err = Arc::clone $ &w.err,
     code = Arc::clone $ &w.code,
   }),
+}) (Mind {
+  inner = Arc::new (w.seen.clone ()),
 })
 
 -- Runs an effect on the world and returns its value.

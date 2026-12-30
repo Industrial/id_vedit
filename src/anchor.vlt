@@ -101,17 +101,17 @@ pub data Anchor
 
 pub parse_anchor : &str -> Result Anchor String
 parse_anchor spelled =
-  head = (((spelled.split '|').next ()).unwrap_or "").trim ()
+  head = (((spelled.split (['|', '\t'])).next ()).unwrap_or "").trim ()
   | head == "0" || head == "0#" = Ok (Anchor {
     line = 0,
     hash = String::new (),
   })
   | _                           =
-    bad    = "bad anchor {spelled}: use N#hh as read shows it"
-    (n, h) = (head.split_once '#').unwrap_or ("", "")
+    bad    = "bad anchor {spelled}: use a line number as read shows it, or N#hh"
+    (n, h) = (head.split_once '#').unwrap_or (head, "")
     parsed = (n.trim ().parse () : Result usize std::num::ParseIntError).unwrap_or 0
-    | parsed == 0 || h.chars ().count () != 2 = Err bad
-    | _                                       = Ok (Anchor {
+    | parsed == 0 || (head.contains '#' && h.chars ().count () != 2) = Err bad
+    | _                                                              = Ok (Anchor {
       line = parsed,
       hash = h.to_string (),
     })
@@ -162,16 +162,21 @@ test "hashes: two letters per line, eight hex digits per file"
   sx = "3{MARK}{line_hash "x"}|x\n"
   assert_eq! \-> shown 3 "x" \-> sx
 
-test "anchors parse as N#hh, the shown line, or 0; anything else is refused"
+test "anchors parse as N#hh, a bare N, the shown line, or 0; anything else is refused"
   a = (parse_anchor "12#qk").expect "anchor"
   assert_eq! \-> a.line \-> 12
   assert_eq! \-> a.hash \-> "qk"
   assert_eq! \-> parse_anchor "12#qk|fn main" \-> Ok a
+  assert_eq! \-> (parse_anchor "12").expect "bare" \-> Anchor {
+    line = 12,
+    hash = String::new (),
+  }
+  assert_eq! \-> (parse_anchor "12\tfn main").map (\b -> b.line) \-> Ok 12
   assert_eq! \-> (parse_anchor "0").expect "start" \-> Anchor {
     line = 0,
     hash = String::new (),
   }
-  mut it = ["12", "x#qk", "0#qk", "12#q", "12#qkz", ""].into_iter ()
+  mut it = ["x", "x#qk", "0#qk", "12#q", "12#qkz", ""].into_iter ()
   loop
     Some bad = it.next () else break
     assert! \-> (parse_anchor bad).is_err () \-> "{bad}"

@@ -4,8 +4,10 @@
 //! The source is Voltaic on id_effect:
 //! - `src/anchor.vlt`: anchors (`N#hh`), documents, hashes (pure).
 //! - `src/ops.vlt`: edit ops checked against the file and applied (pure).
+//! - `src/seen.vlt`: what each read showed, and where those lines are now (pure, plus the store).
+//! - `src/pdf.vlt`, `src/notebook.vlt`: PDF text and notebook cells as text (pure).
 //! - `src/span.vlt`: where a definition ends, from vctx's extractor (pure).
-//! - `src/ports.vlt`: the capabilities: files, the path policy, the terminal.
+//! - `src/ports.vlt`: the capabilities: files, the path policy, the terminal, what was shown.
 //! - `src/tools.vlt`: read, edit, write and symbol over the capabilities.
 //! - `src/mcp.vlt`, `src/cli.vlt`: the MCP wire and the command line.
 //! - `src/app.vlt`: the program; `src/memory.vlt`: in-memory capabilities (tests).
@@ -39,7 +41,9 @@ macro_rules! voltaic {
     )*};
 }
 
-voltaic!(anchor, ops, span, ports, tools, mcp, cli, app, live);
+voltaic!(
+    anchor, ops, seen, span, ports, pdf, notebook, tools, mcp, cli, app, live
+);
 
 #[cfg(test)]
 voltaic!(memory);

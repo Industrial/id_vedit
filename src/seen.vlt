@@ -1,0 +1,267 @@
+-- What the agent has been shown of each file (pure, plus the store that keeps
+-- it for as long as the process runs).
+--
+-- `read` answers as the built-in Read does, `N<TAB>text`, with no hash per
+-- line, so an edit can name lines by number alone. Each answer is kept as a
+-- view: the lines it showed and the whole file as it was then. A line number in
+-- an edit means that line in the latest view that showed it; a line diff from
+-- that file to the file now says where the line is now, or that it changed
+-- (then the edit is refused). So an edit after other edits, the agent's own or
+-- anyone's, still lands on the lines the agent saw, or does not land at all.
+
+import std::collections::HashMap
+import std::sync::{Arc, Mutex, PoisonError}
+import std::time::{Duration, Instant}
+
+import id_effect::{Effect, Never, sync}
+import similar::{Algorithm, DiffTag, capture_diff_slices_deadline}
+
+import crate::anchor::{Anchor, Doc, line_hash}
+import crate::ops::Op
+import crate::ports::Memory
+
+-- Views kept per file; the oldest goes first.
+pub const MAX_VIEWS : usize = 16
+
+-- The longest a line diff may take; past it the diff is coarser, never wrong
+-- (a line it cannot place is reported as changed).
+pub const DIFF_MILLIS : u64 = 2000
+
+-- Lines `from..=to` as shown, and the whole file they were shown from.
+@derive Debug Clone PartialEq Eq
+pub data View
+  pub from  usize
+  pub to    usize
+  pub hash  String
+  pub lines (Arc (Vec String))
+
+-- One file: its views, newest last, and the hash of the file as the agent
+-- last knew it (shown by read, or written by vedit).
+@derive Debug Clone PartialEq Eq Default
+pub data Seen
+  pub views (Vec View)
+  pub known (Option String)
+
+-- `seen` with one more view, which is now what the agent knows.
+pub viewed : &Seen -> usize -> usize -> String -> Arc (Vec String) -> Seen
+viewed seen from to hash lines =
+  mut views = seen.views.clone ()
+  views.push (View {
+    from,
+    to,
+    hash = hash.clone (),
+    lines,
+  })
+  kept = views.split_off (views.len ().saturating_sub MAX_VIEWS)
+  Seen {
+    views = kept,
+    known = Some hash,
+  }
+
+-- `seen` after vedit wrote the file: the agent knows the file it wrote.
+pub wrote : &Seen -> String -> Seen
+wrote seen hash = Seen {
+  views = seen.views.clone (),
+  known = Some hash,
+}
+
+-- The latest view that showed every line of `from..=to`.
+pub view_of : &Seen -> usize -> usize -> Option (&View)
+view_of seen from to = seen.views.iter ().rev ().find (\v -> v.from <= from && to <= v.to)
+
+-- Where each line of `old` is in `new` (1-based), if it is there unchanged.
+pub moved : &[String] -> &[String] -> Vec (Option usize)
+moved old new =
+  mut out = (std::iter::repeat_n (None : Option usize) (old.len ())).collect () : Vec (Option usize)
+  deadline = Instant::now () + Duration::from_millis DIFF_MILLIS
+  mut it = (capture_diff_slices_deadline Algorithm::Myers old new (Some deadline)).into_iter ()
+  loop
+    Some op = it.next () else break
+    (tag, a, b) = op.as_tag_tuple ()
+    | tag == DiffTag::Equal =
+      mut k = (0..(a.end - a.start)).into_iter ()
+      loop
+        Some i = k.next () else break
+        out[a.start + i] := Some (b.start + i + 1)
+  out
+
+-- The view's file mapped onto the file now (`now`: its hash).
+mapped : &View -> &Doc -> &str -> Vec (Option usize)
+mapped v doc now =
+  | v.hash == now = ((1..=v.lines.len ()).map (\n -> Some n)).collect ()
+  | _             = moved (&v.lines) (&doc.lines)
+
+-- Why a line number does not name a line now.
+@derive Debug Clone PartialEq Eq
+pub data Miss
+  -- No view showed it.
+  = Unread usize
+  -- It changed since it was shown; the second number is where to look now.
+  | Changed usize usize
+  -- A range that ends before it starts.
+  | Backwards usize usize
+
+-- Lines `from..=to` as shown, placed in the file now: their first line now,
+-- when every one of them is still there, unchanged and still together.
+pub placed : &Seen -> &Doc -> &str -> usize -> usize -> Result usize Miss
+placed seen doc now from to =
+  | to < from = Err $ Miss::Backwards from to
+  | _         = (view_of seen from to).map_or (Err $ Miss::Unread from) (\view -> landed (&mapped view doc now) from to)
+
+-- Lines from..=to through `map`: their first line now, if they are all there, together.
+landed : &[Option usize] -> usize -> usize -> Result usize Miss
+landed map from to =
+  first = map[from - 1]
+  whole = (from..=to).all (\l -> map[l - 1] == first.map (\f -> f + (l - from)))
+  | whole && first.is_some () = Ok (first.unwrap_or 0)
+  | _                         = Err $ Miss::Changed from (near map from)
+
+-- Where the nearest line at or before `line` that is still there is now.
+near : &[Option usize] -> usize -> usize
+near map line = ((map[0..line].iter ().rev ()).find_map (\m -> *m)).unwrap_or 1
+
+-- Whether an anchor is a bare line number (no hash): one to place through a view.
+pub bare : &Anchor -> bool
+bare a = a.line > 0 && a.hash.is_empty ()
+
+-- Line `n` now as a checked anchor.
+fresh : &Doc -> usize -> Anchor
+fresh doc n = Anchor {
+  line = n,
+  hash = line_hash (&doc.lines[n - 1]),
+}
+
+-- One anchor placed (bare) or kept (hashed, or 0).
+one : &Seen -> &Doc -> &str -> &Anchor -> Result Anchor Miss
+one seen doc now a =
+  | bare a = Ok $ fresh doc (placed seen doc now a.line a.line)?
+  | _      = Ok a.clone ()
+
+-- A range placed: two bare ends as one range (every line in it must still be
+-- there, together), else each end on its own.
+pair : &Seen -> &Doc -> &str -> &Anchor -> &Anchor -> Result (Anchor, Anchor) Miss
+pair seen doc now a b =
+  | bare a && bare b =
+    f = (placed seen doc now a.line b.line)?
+    Ok (fresh doc f, fresh doc (f + (b.line - a.line)))
+  | _                = Ok ((one seen doc now a)?, (one seen doc now b)?)
+
+-- The ops with every bare line number replaced by a checked anchor of the
+-- line it names now.
+pub resolved : &Seen -> &Doc -> &str -> &[Op] -> Result (Vec Op) Miss
+resolved seen doc now ops =
+  mut out = Vec::new () : Vec Op
+  mut it = ops.iter ()
+  loop
+    Some op = it.next () else break
+    | op is Op::Replace a b text   =
+      (x, y) = (pair seen doc now a b)?
+      out.push (Op::Replace x y (text.clone ()))
+    | op is Op::InsertAfter a text = out.push (Op::InsertAfter (one seen doc now a)? (text.clone ()))
+    | op is Op::Delete a b         =
+      (x, y) = (pair seen doc now a b)?
+      out.push (Op::Delete x y)
+  Ok out
+
+-- The store: one `Seen` per file (resolved path), shared by every call.
+@derive Clone
+pub data Store
+  pub map (Arc (Mutex (HashMap String Seen)))
+
+pub store : Store
+store = Store {
+  map = Arc::new $ Mutex::new $ HashMap::new (),
+}
+
+recalled : &Arc (Mutex (HashMap String Seen)) -> &str -> Seen
+recalled map path = (((map.lock ().unwrap_or_else PoisonError::into_inner).get path).cloned ()).unwrap_or_default ()
+
+kept_in : &Arc (Mutex (HashMap String Seen)) -> String -> Seen -> ()
+kept_in map path seen =
+  mut m = map.lock ().unwrap_or_else PoisonError::into_inner
+  m.insert path seen
+  ()
+
+instance Memory Store
+  recall : &Self -> String -> Effect Seen Never
+  recall it path =
+    map = Arc::clone $ &it.map
+    sync $ move \-> recalled (&map) (&path)
+  keep : &Self -> String -> Seen -> Effect () Never
+  keep it path seen =
+    map = Arc::clone $ &it.map
+    sync $ move \-> kept_in (&map) path seen
+
+@cfg test
+import crate::anchor::{doc_of, file_hash}
+
+@cfg test
+lines_of : &str -> Arc (Vec String)
+lines_of text = Arc::new $ (doc_of text).lines
+
+@cfg test
+seen_of : &str -> usize -> usize -> Seen
+seen_of text from to = viewed (&Seen::default ()) from to (file_hash (text.as_bytes ())) (lines_of text)
+
+test "a view is the newest that showed the lines; at most MAX_VIEWS are kept"
+  mut s = seen_of "a\nb\nc\n" 1 3
+  s := viewed (&s) 2 2 ("h2".to_string ()) (lines_of "a\nB\nc\n")
+  assert_eq! \-> (view_of (&s) 2 2).map (\v -> v.hash.clone ()) \-> Some ("h2".to_string ())
+  assert_eq! \-> (view_of (&s) 1 3).map (\v -> v.from) \-> Some 1
+  assert! \-> (view_of (&s) 1 4).is_none ()
+  assert_eq! \-> s.known \-> Some ("h2".to_string ())
+  mut it = (0..20).into_iter ()
+  loop
+    Some i = it.next () else break
+    s := viewed (&s) i i "h{i}" (lines_of "x\n")
+  assert_eq! \-> s.views.len () \-> MAX_VIEWS
+  assert_eq! \-> (wrote (&s) ("w".to_string ())).known \-> Some ("w".to_string ())
+
+test "moved: unchanged lines are found where they are now"
+  old = (doc_of "a\nb\nc\nd\n").lines
+  new = (doc_of "z\na\nb\nC\nd\n").lines
+  assert_eq! \-> moved (&old) (&new) \-> [Some 2, Some 3, None, Some 5].to_vec ()
+
+test "placed: through the view's file to the file now, or why not"
+  text = "a\nb\nc\nd\n"
+  s    = seen_of text 1 4
+  now  = doc_of "new\na\nb\nc\nd\n"
+  h    = file_hash b"new\na\nb\nc\nd\n"
+  assert_eq! \-> placed (&s) (&now) (&h) 2 3 \-> Ok 3
+  same = doc_of text
+  assert_eq! \-> placed (&s) (&same) (&file_hash (text.as_bytes ())) 4 4 \-> Ok 4
+  assert_eq! \-> placed (&s) (&now) (&h) 5 5 \-> Err (Miss::Unread 5)
+  assert_eq! \-> placed (&s) (&now) (&h) 3 2 \-> Err (Miss::Backwards 3 2)
+  changed = doc_of "a\nB\nc\nd\n"
+  assert_eq! \-> placed (&s) (&changed) "x" 2 2 \-> Err (Miss::Changed 2 1)
+  assert_eq! \-> placed (&s) (&changed) "x" 1 3 \-> Err (Miss::Changed 1 1)
+  split = doc_of "a\nb\nX\nc\nd\n"
+  assert_eq! \-> placed (&s) (&split) "x" 2 3 \-> Err (Miss::Changed 2 2)
+  gone = doc_of "q\n"
+  assert_eq! \-> placed (&s) (&gone) "x" 1 1 \-> Err (Miss::Changed 1 1)
+
+test "resolved: bare numbers become checked anchors of the lines now; hashed ones stay"
+  s   = seen_of "a\nb\nc\n" 1 3
+  now = doc_of "top\na\nb\nc\n"
+  h   = file_hash b"top\na\nb\nc\n"
+  n   = \l : usize -> Anchor {
+    line = l,
+    hash = String::new (),
+  }
+  ops = [Op::Replace (n 1) (n 2) ([].to_vec ()), Op::InsertAfter (n 3) ([].to_vec ()), Op::Delete (n 3) (fresh (&now) 1), Op::InsertAfter (n 0) ([].to_vec ())].to_vec ()
+  r   = (resolved (&s) (&now) (&h) (&ops)).expect "resolved"
+  assert_eq! \-> r[0] \-> Op::Replace (fresh (&now) 2) (fresh (&now) 3) ([].to_vec ())
+  assert_eq! \-> r[1] \-> Op::InsertAfter (fresh (&now) 4) ([].to_vec ())
+  assert_eq! \-> r[2] \-> Op::Delete (fresh (&now) 4) (fresh (&now) 1)
+  assert_eq! \-> r[3] \-> Op::InsertAfter (n 0) ([].to_vec ())
+  bad = resolved (&s) (&now) (&h) (&[Op::Delete (n 9) (n 9)].to_vec ())
+  assert_eq! \-> bad \-> Err (Miss::Unread 9)
+
+test "the store keeps one Seen per file"
+  st = store ()
+  s  = seen_of "a\n" 1 1
+  _k = (st.keep ("/w/a".to_string ()) (s.clone ())).block_on ()
+  got = (st.recall ("/w/a".to_string ())).block_on ()
+  assert! \-> matches!(got, id_effect::Exit::Success(ref x) if *x == s)
+  none = (st.recall ("/w/b".to_string ())).block_on ()
+  assert! \-> matches!(none, id_effect::Exit::Success(ref x) if x.views.is_empty ())
