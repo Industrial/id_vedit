@@ -1,16 +1,36 @@
--- The binary itself: what it prints, and its exit codes.
+-- The binary itself: the subcommands and the MCP server on stdio, in a scratch
+-- directory with its own HOME (so vctx's policy is the built-in one).
 
-import std::process::{Command, Output}
+import std::io::Write
+import std::process::{Command, Output, Stdio}
 
 const BIN : &str = env! \-> "CARGO_BIN_EXE_vedit"
 
 const VERSION : &str = env! \-> "CARGO_PKG_VERSION"
 
-run : &[&str] -> Output
-run args =
+scratch : &str -> String
+scratch tag =
+  dir = (std::env::temp_dir ()).join "vedit-bin-{tag}-{std::process::id ()}"
+  (std::fs::remove_dir_all $ &dir).ok ()
+  (std::fs::create_dir_all $ &dir).ok ()
+  dir.to_string_lossy ().to_string ()
+
+run : &str -> &[&str] -> &str -> Output
+run dir args input =
   mut c = Command::new BIN
   c.args args
-  (c.output ()).expect "the binary runs"
+  c.current_dir dir
+  c.env "HOME" dir
+  c.env "XDG_CONFIG_HOME" (&"{dir}/.config")
+  c.env "VCTX_AUDIT" (&"{dir}/audit.jsonl")
+  c.stdin (Stdio::piped ())
+  c.stdout (Stdio::piped ())
+  c.stderr (Stdio::piped ())
+  mut child = (c.spawn ()).expect "the binary runs"
+  mut sink = (child.stdin.take ()).expect "stdin"
+  (sink.write_all (input.as_bytes ())).expect "stdin written"
+  drop sink
+  (child.wait_with_output ()).expect "the binary exits"
 
 out : &Output -> String
 out o = (String::from_utf8_lossy (&o.stdout)).into_owned ()
@@ -18,21 +38,53 @@ out o = (String::from_utf8_lossy (&o.stdout)).into_owned ()
 err : &Output -> String
 err o = (String::from_utf8_lossy (&o.stderr)).into_owned ()
 
-test "it greets the world, or a name, and exits 0"
-  world = run (&[])
-  assert_eq! \-> world.status.code () \-> Some 0
-  assert_eq! \-> out (&world) \-> "hello, world\n"
-  assert_eq! \-> err (&world) \-> ""
-  ada = run (&["ada"])
-  assert_eq! \-> out (&ada) \-> "hello, ada\n"
-
-test "--version says the crate's version"
-  v = run (&["--version"])
+test "--version and --help exit 0; a bad command line exits 2"
+  dir = scratch "meta"
+  v   = run (&dir) (&["--version"]) ""
   assert_eq! \-> v.status.code () \-> Some 0
   assert_eq! \-> out (&v) \-> format! \-> "vedit {VERSION}\n"
-
-test "a bad command line exits 2 with the usage on stderr"
-  bad = run (&["--loud"])
+  h = run (&dir) (&["--help"]) ""
+  assert! \-> (out (&h)).starts_with "usage: vedit"
+  bad = run (&dir) (&["frob"]) ""
   assert_eq! \-> bad.status.code () \-> Some 2
-  assert_eq! \-> out (&bad) \-> ""
   assert! \-> (err (&bad)).contains "usage: vedit" \-> "{err (&bad)}"
+
+test "write, read, edit and symbol from a shell"
+  dir = scratch "tools"
+  w   = run (&dir) (&["write", "a.rs"]) "fn main() {{\n    println!(\"hi\");\n}}\n"
+  assert_eq! \-> w.status.code () \-> Some 0 \-> "{err (&w)}"
+  assert! \-> (out (&w)).starts_with "created a.rs: 3 lines" \-> "{out (&w)}"
+  r = run (&dir) (&["read", "a.rs"]) ""
+  shown = out (&r)
+  assert! \-> shown.starts_with "a.rs 3 lines #" \-> "{shown}"
+  second = (((shown.lines ().nth 2).unwrap_or "").split '|').next ().unwrap_or ""
+  ops = "[{{\"op\":\"replace\",\"from\":\"{second}\",\"text\":\"    println!(\\\"bye\\\");\"}}]"
+  e = run (&dir) (&["edit", "a.rs", &ops]) ""
+  assert_eq! \-> e.status.code () \-> Some 0 \-> "{err (&e)}"
+  assert! \-> (std::fs::read_to_string (&"{dir}/a.rs")).unwrap_or_default ().contains "bye"
+  stale = run (&dir) (&["edit", "a.rs", &ops]) ""
+  assert_eq! \-> stale.status.code () \-> Some 2
+  assert! \-> (err (&stale)).contains "stale" \-> "{err (&stale)}"
+  s = run (&dir) (&["symbol", "a.rs", "main"]) ""
+  assert! \-> (out (&s)).starts_with "a.rs fn main lines 1-3" \-> "{out (&s)}"
+  secret = run (&dir) (&["write", ".env"]) "K=1\n"
+  assert_eq! \-> secret.status.code () \-> Some 2
+  assert! \-> !(std::path::Path::new (&"{dir}/.env")).exists ()
+
+test "the MCP server answers each line and stops at the end of stdin"
+  dir = scratch "mcp"
+  (std::fs::write (&"{dir}/b.txt") "x\n").ok ()
+  lines = "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{}}}}\n{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":\"read\",\"arguments\":{{\"path\":\"b.txt\"}}}}}}\n"
+  m = run (&dir) (&[]) lines
+  assert_eq! \-> m.status.code () \-> Some 0
+  said = out (&m)
+  assert_eq! \-> said.lines ().count () \-> 2 \-> "{said}"
+  assert! \-> said.contains "b.txt 1 lines" \-> "{said}"
+
+test "a policy file that does not load stops vedit with exit 2"
+  dir = scratch "policy"
+  (std::fs::create_dir_all (&"{dir}/.config/vctx")).ok ()
+  (std::fs::write (&"{dir}/.config/vctx/policy.json") "not json").ok ()
+  r = run (&dir) (&["read", "x"]) ""
+  assert_eq! \-> r.status.code () \-> Some 2
+  assert! \-> (err (&r)).starts_with "vedit: policy:" \-> "{err (&r)}"

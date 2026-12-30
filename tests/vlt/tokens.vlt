@@ -1,0 +1,187 @@
+-- The acceptance measurement (#1060): five scripted edit tasks, each done
+-- with vedit (read, then one edit call) and as Claude Code's built-in Read and
+-- Edit would do it, counting the bytes an agent sends and gets back: the tool
+-- inputs as JSON, and the result text.
+--
+-- vedit's side is the real binary. The built-in side is modelled: Read answers
+-- `cat -n` lines (`%6d<TAB>text`), Edit takes `file_path`, `old_string` (the
+-- replaced lines, widened by a line at a time until unique, as Edit demands)
+-- and `new_string`, and answers "The file PATH has been updated successfully.".
+-- Read's appended reminder text is left out, which favours the built-in.
+--
+-- Run with `cargo test --test suite tokens -- --nocapture` to see the table.
+
+import std::process::Command
+
+import serde_json::{Map, Value}
+
+import id_vedit::anchor::anchor_of
+
+const BIN : &str = env! \-> "CARGO_BIN_EXE_vedit"
+
+-- One task: the lines it changes (1-based, inclusive) and what replaces them.
+-- `insert` puts `new` after line `from` instead; an empty `new` deletes.
+@derive Clone
+data Change
+  from   usize
+  to     usize
+  new    String
+  insert bool
+
+scratch : String
+scratch =
+  dir = (std::env::temp_dir ()).join "vedit-tokens-{std::process::id ()}"
+  (std::fs::remove_dir_all $ &dir).ok ()
+  (std::fs::create_dir_all $ &dir).ok ()
+  dir.to_string_lossy ().to_string ()
+
+vedit : &str -> &[&str] -> String
+vedit dir args =
+  mut c = Command::new BIN
+  c.args args
+  c.current_dir dir
+  c.env "HOME" dir
+  c.env "XDG_CONFIG_HOME" (&"{dir}/.config")
+  c.env "VCTX_AUDIT" (&"{dir}/audit.jsonl")
+  o = (c.output ()).expect "vedit runs"
+  assert! \-> o.status.success () \-> "{String::from_utf8_lossy (&o.stderr)}"
+  (String::from_utf8_lossy (&o.stdout)).into_owned ()
+
+obj : Vec (&str, Value) -> Value
+obj pairs = Value::Object ((pairs.into_iter ().map (\p -> (p.0.to_string (), p.1))).collect () : Map String Value)
+
+-- The built-in Read's answer for a text.
+cat_n : &str -> String
+cat_n text = ((text.lines ().enumerate ()).map (\il -> format! \-> "{:>6}\t{}\n" \-> il.0 + 1 \-> il.1)).collect ()
+
+-- Lines `a..=b` of `lines`, joined.
+joined : &[&str] -> usize -> usize -> String
+joined lines a b = lines[a - 1..b].join "\n"
+
+-- The smallest run of whole lines around `a..=b` that occurs once in `text`.
+unique : &str -> &[&str] -> usize -> usize -> (usize, usize)
+unique text lines a b =
+  mut lo = a
+  mut hi = b
+  mut grow_low = true
+  loop
+    | (text.matches (&joined lines lo hi)).count () <= 1 || (lo == 1 && hi == lines.len ()) = break
+    | grow_low && lo > 1 = lo -= 1
+    | hi < lines.len ()  = hi += 1
+    | _                  = lo -= 1
+    grow_low := !grow_low
+  (lo, hi)
+
+-- The built-in Edit calls (input JSON plus answer) for a list of changes.
+builtin_edits : &str -> &str -> &[Change] -> usize
+builtin_edits path text changes =
+  lines   = (text.lines ()).collect () : Vec (&str)
+  mut sum = 0 : usize
+  mut it = changes.iter ()
+  loop
+    Some c = it.next () else break
+    (a, b)  = (if_insert c)
+    (lo, hi) = unique text (&lines) a b
+    before  = joined (&lines) lo (a - 1)
+    after   = joined (&lines) (b + 1) hi
+    middle =
+      | c.insert = "{joined (&lines) a b}\n{c.new}"
+      | _        = c.new.clone ()
+    old = joined (&lines) lo hi
+    new = (([before, middle, after].iter ()).filter (\s -> !s.is_empty ())).cloned ().collect () : Vec String
+    req = obj ([("file_path", Value::from path), ("old_string", Value::from old), ("new_string", Value::from (new.join "\n"))].to_vec ())
+    sum += req.to_string ().len ()
+    sum += "The file {path} has been updated successfully.".len ()
+  sum
+
+-- The line range a change's old_string must cover: the changed lines, or for
+-- an insert the line it goes after.
+if_insert : &Change -> (usize, usize)
+if_insert c = (c.from, c.to)
+
+-- vedit's edit call (input JSON) for the changes, as ops.
+ops_of : &[&str] -> &[Change] -> Value
+ops_of lines changes =
+  mut ops = Vec::new () : Vec Value
+  mut it = changes.iter ()
+  loop
+    Some c = it.next () else break
+    from = anchor_of c.from (lines[c.from - 1])
+    to   = anchor_of c.to (lines[c.to - 1])
+    | c.insert           = ops.push (obj ([("op", Value::from "insert_after"), ("at", Value::from from), ("text", Value::from (c.new.clone ()))].to_vec ()))
+    | c.new.is_empty ()  = ops.push (obj ([("op", Value::from "delete"), ("from", Value::from from), ("to", Value::from to)].to_vec ()))
+    | from == to         = ops.push (obj ([("op", Value::from "replace"), ("from", Value::from from), ("text", Value::from (c.new.clone ()))].to_vec ()))
+    | _                  = ops.push (obj ([("op", Value::from "replace"), ("from", Value::from from), ("to", Value::from to), ("text", Value::from (c.new.clone ()))].to_vec ()))
+  Value::Array ops
+
+-- One task, both ways: (vedit bytes, built-in bytes).
+measured : &str -> &str -> &[Change] -> (usize, usize)
+measured name fixture changes =
+  dir  = scratch ()
+  path = "{dir}/{name}.vlt"
+  (std::fs::write (&path) fixture).expect "fixture"
+  lines = (fixture.lines ()).collect () : Vec (&str)
+  -- vedit: read, then one edit.
+  read_req   = (obj ([("path", Value::from (path.clone ()))].to_vec ())).to_string ()
+  read_reply = vedit (&dir) (&["read", &path])
+  ops        = (ops_of (&lines) changes).to_string ()
+  edit_req   = (obj ([("path", Value::from (path.clone ())), ("ops", ops_of (&lines) changes)].to_vec ())).to_string ()
+  edit_reply = vedit (&dir) (&["edit", &path, &ops])
+  mine       = read_req.len () + read_reply.len () + edit_req.len () + edit_reply.len ()
+  -- The built-in: Read, then one Edit per change.
+  b_read = (obj ([("file_path", Value::from (path.clone ()))].to_vec ())).to_string ().len () + (cat_n fixture).len ()
+  theirs = b_read + builtin_edits (&path) fixture changes
+  println! \-> "{name:<22} vedit {mine:>6} B   built-in {theirs:>6} B   ({} %)" \-> mine * 100 / theirs
+  (mine, theirs)
+
+line_of : &str -> &str -> usize
+line_of text needle = 1 + ((text.lines ().position (\l -> l.contains needle)).expect needle)
+
+test "tokens: vedit is no larger than Read + Edit on five edit tasks"
+  root    = env! \-> "CARGO_MANIFEST_DIR"
+  fixture = (std::fs::read_to_string (&"{root}/src/ops.vlt")).expect "src/ops.vlt"
+  one     = line_of (&fixture) "pub const CONTEXT"
+  fun     = line_of (&fixture) "pub staleness :"
+  ins     = line_of (&fixture) "pub ordered :"
+  del     = line_of (&fixture) "pub data Splice"
+  tasks   = [("one-line", [Change {
+    from = one,
+    to = one,
+    new = "pub const CONTEXT : usize = 3".to_string (),
+    insert = false,
+  }].to_vec ()), ("function-body", [Change {
+    from = fun,
+    to = fun + 15,
+    new = "pub staleness : &Doc -> &[Op] -> Option String\nstaleness doc ops =\n  bad = (ops.iter ().flat_map anchors_of).filter (\\a -> !(holds doc a))\n  notes = (bad.map (\\a -> stale_note doc (&a))).collect () : Vec String\n  | notes.is_empty () = None\n  | _                 = Some \"refused: {{notes.len ()}} stale anchor(s), nothing written\\n{{notes.concat ()}}\"".to_string (),
+    insert = false,
+  }].to_vec ()), ("insert-5-lines", [Change {
+    from = ins - 1,
+    to = ins - 1,
+    new = "-- Splices are applied in file order.\n-- Two splices may touch but never overlap.\n-- An insert at a replaced range's last line\n-- goes after the replacement.\n--".to_string (),
+    insert = true,
+  }].to_vec ()), ("delete-8-lines", [Change {
+    from = del - 1,
+    to = del + 6,
+    new = String::new (),
+    insert = false,
+  }].to_vec ()), ("three-edits", [Change {
+    from = one,
+    to = one,
+    new = "pub const CONTEXT : usize = 4".to_string (),
+    insert = false,
+  }, Change {
+    from = fun,
+    to = fun,
+    new = "pub staleness : &Doc -> &[Op] -> Option (String)".to_string (),
+    insert = false,
+  }, Change {
+    from = ins,
+    to = ins,
+    new = "pub ordered : &[Op] -> Result (Vec Splice) (String)".to_string (),
+    insert = false,
+  }].to_vec ())].to_vec ()
+  mut it = tasks.iter ()
+  loop
+    Some t = it.next () else break
+    (mine, theirs) = measured t.0 (&fixture) (&t.1)
+    assert! \-> mine <= theirs \-> "{}: vedit {mine} B > built-in {theirs} B" \-> t.0
