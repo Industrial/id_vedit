@@ -8,7 +8,7 @@ license = "MIT"
 repository = "https://github.com/Industrial/id_vedit"
 homepage = "https://github.com/Industrial/id_vedit"
 readme = "README.md"
-keywords = ["cli", "voltaic", "id_effect"]
+keywords = ["cli", "mcp", "agents", "editor", "voltaic"]
 categories = ["command-line-utilities"]
 # The crate is the Rust and Voltaic sources; the Nix and devenv files are for
 # the repository, not for crates.io.
@@ -28,6 +28,13 @@ build = "build.rs"
 [dependencies]
 # One id_effect version per build (types do not unify across versions): pinned exactly.
 id_effect = { version = "=0.13.0", default-features = false }
+# The path policy (credential paths refused, the allowed roots, the audit log)
+# and the definition extractor of the code index: vctx's own, not a copy.
+id_vctx = "=0.1.0"
+# The MCP wire (JSON-RPC 2.0, one message per line) and the edit ops.
+serde_json = "1"
+# Images go back to the agent as MCP image content, base64-encoded.
+base64 = "0.22"
 
 # Voltaic as a library: build.rs compiles src/*.vlt to Rust. The published
 # crates ship their generated Rust, so no voltaic binary or bootstrap is needed.
