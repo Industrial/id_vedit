@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.2 - 2026-12-30
+
+### Fixes
+
+- fix: an edit whose text matches needs no read (#8) (#9) (f4fb418)
+
 ## 0.1.1 - 2026-12-30
 
 ### Features
