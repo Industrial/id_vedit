@@ -14,7 +14,7 @@ pub const PROTOCOL : &str = "2025-06-18"
 -- A request line longer than this is refused unread.
 pub const MAX_MESSAGE_BYTES : usize = 16777216
 
-pub const INSTRUCTIONS : &str = "vedit reads and edits files. read shows lines as N<TAB>text, as the built-in Read does (PDFs as text, notebooks as cells, images as images). edit names lines by those numbers (replace, insert_after, delete, several per call), each op with the exact text of its first and last line (or the whole range, old; insert_after: the line it follows, after): numbers mean the lines read showed you, even after other edits, or, with no read (a search found them), the lines in the file now; text that is not the file's there refuses the whole call and the reply shows the lines now. write creates a file or overwrites one you have read. symbol shows, replaces or inserts after a definition by name. Every path goes through the vctx policy. They replace the built-in Read, Edit and Write."
+pub const INSTRUCTIONS : &str = "Use vedit read/edit/write instead of the built-in Read/Edit/Write."
 
 pair : &str -> Value -> (String, Value)
 pair k v = (k.to_string (), v)
@@ -151,3 +151,7 @@ test "results: text content, an image after it, and the error flag"
     image = Some ("image/png".to_string (), "AAAA".to_string ()),
   })
   assert_eq! \-> alone["content"][0]["type"] \-> "image"
+
+test "the definitions and instructions a session caches stay small (1,700 bytes at most; 3,433 before)"
+  tools = (Value::Array $ definitions ()).to_string ()
+  assert! \-> tools.len () + INSTRUCTIONS.len () <= 1700 \-> "{tools.len ()} + {INSTRUCTIONS.len ()}"
