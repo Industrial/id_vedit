@@ -1,0 +1,562 @@
+-- The four tools, `read`, `edit`, `write` and `symbol`, over the capabilities.
+-- Each one: the path through the policy, the file read, a pure decision
+-- (`answer_*`), and at most one write, last. A refusal of any kind is decided
+-- before the write, so nothing is ever half done.
+
+import base64::Engine
+import base64::engine::general_purpose::STANDARD
+
+import id_effect::{Effect, Need, Never, fail, need, succeed}
+import serde_json::{Map, Value}
+
+import crate::anchor::{Doc, MARK, anchor_of, doc_of, file_hash, parse_anchor, shown_range, text_of}
+import crate::ops::{Edited, Op, applied, lines_of_text, ops_of, summary}
+import crate::ports::{AppEnv, Disk, Policy}
+import crate::span::spans_of
+
+-- What `read` shows at most in one answer; a longer file is cut, with a note.
+pub const MAX_LINES : usize = 2000
+pub const MAX_BYTES : usize = 98304
+
+-- Images larger than this are not sent.
+pub const MAX_IMAGE_BYTES : usize = 10485760
+
+-- Lines `around` shows on each side.
+pub const AROUND : usize = 5
+
+-- A tool's answer: text, whether it is an error, and an image (MIME type, base64).
+@derive Debug Clone PartialEq Eq
+pub data Reply
+  pub text  String
+  pub error bool
+  pub image (Option (String, String))
+
+pub ok_reply : String -> Reply
+ok_reply text = Reply {
+  text,
+  error = false,
+  image = None,
+}
+
+pub err_reply : String -> Reply
+err_reply text = Reply {
+  text,
+  error = true,
+  image = None,
+}
+
+pub str_arg : &Value -> &str -> Option String
+str_arg args key = ((args.get key).and_then (\v -> v.as_str ())).map (\s -> s.to_string ())
+
+-- A required string argument.
+needed : &Value -> &str -> &str -> Result String String
+needed args key tool = ((str_arg args key).filter (\s -> !s.is_empty ())).ok_or "{tool} needs {key}"
+
+-- What one tool call will write, if anything, and what it answers.
+@derive Debug Clone PartialEq Eq
+pub data Planned
+  pub bytes  (Option (Vec u8))
+  pub before (Option String)
+  pub text   String
+
+answered : String -> Planned
+answered text = Planned {
+  bytes = None,
+  before = None,
+  text,
+}
+
+-- The text of a file an edit may change: UTF-8, or refused (never rewritten lossily).
+text_for_edit : &str -> Option (Vec u8) -> Result (String, String) String
+text_for_edit label bytes =
+  | bytes is None   = Err "no such file: {label}"
+  | bytes is Some b =
+    hash = file_hash $ &b
+    | String::from_utf8 b is Ok t  = Ok (t, hash)
+    | String::from_utf8 b is Err _ = Err "{label} is not UTF-8 text; vedit edits text only"
+
+-- read ------------------------------------------------------------------
+
+mime_of : &str -> Option (&'static str)
+mime_of path =
+  lower = path.to_lowercase ()
+  | lower.ends_with ".png"                             = Some "image/png"
+  | lower.ends_with ".jpg" || lower.ends_with ".jpeg" = Some "image/jpeg"
+  | lower.ends_with ".gif"                             = Some "image/gif"
+  | lower.ends_with ".webp"                            = Some "image/webp"
+  | _                                                  = None
+
+-- The 1-based range to show: `lines` ("N-M", "N", "N-"), else `around` (a
+-- line or an anchor, AROUND lines each side), else the whole file.
+range_of : &Value -> Result (usize, usize) String
+range_of args =
+  | str_arg args "lines" is Some r =
+    num = \s : &str -> s.trim ().parse () : Result usize std::num::ParseIntError
+    | r.split_once '-' is Some (a, b) =
+      from = ((num a).map_err (\_ -> "bad lines {r}: use N-M"))?
+      to =
+        | b.trim ().is_empty () = usize::MAX
+        | _                     = ((num b).map_err (\_ -> "bad lines {r}: use N-M"))?
+      | from == 0 || to < from = Err "bad lines {r}: lines count from 1 and the end is not before the start"
+      | _                      = Ok (from, to)
+    | _                               =
+      one = ((num (&r)).map_err (\_ -> "bad lines {r}: use N-M"))?
+      | one == 0 = Err $ "lines count from 1".to_string ()
+      | _        = Ok (one, one)
+  | str_arg args "around" is Some a =
+    head = (((a.split '#').next ()).unwrap_or "").trim ().to_string ()
+    n    = ((head.parse () : Result usize std::num::ParseIntError).map_err (\_ -> "bad around {a}: a line number or an anchor"))?
+    Ok (n.saturating_sub AROUND, n + AROUND)
+  | _                               = Ok (1, usize::MAX)
+
+-- The lines `from..=to` of `doc` as `read` shows them, capped; and where the cut fell.
+capped : &Doc -> usize -> usize -> (String, Option usize)
+capped doc from to =
+  last    = to.min (doc.lines.len ())
+  mut out = String::new ()
+  mut cut = None : Option usize
+  | from.max 1 <= last =
+    mut it = ((from.max 1)..=last).into_iter ()
+    loop
+      Some n = it.next () else break
+      | cut.is_none () =
+        line = crate::anchor::shown n (&doc.lines[n - 1])
+        | n - from.max 1 >= MAX_LINES || out.len () + line.len () > MAX_BYTES =
+          cut := Some n
+        | _                                                                  = out.push_str (&line)
+  (out, cut)
+
+-- `read` of a text file.
+pub shown_text : &str -> &[u8] -> (usize, usize) -> String
+shown_text label bytes range =
+  (from, to) = range
+  doc        = doc_of $ &String::from_utf8_lossy bytes
+  total      = doc.lines.len ()
+  hash       = file_hash bytes
+  whole      = from <= 1 && to >= total
+  (body, cut) = capped (&doc) from to
+  head =
+    | whole = "{label} {total} lines {MARK}{hash}\n"
+    | _     = "{label} lines {from.max 1}-{to.min total} of {total} {MARK}{hash}\n"
+  | from > total && total > 0 = "{label} has {total} lines: nothing at line {from}\n"
+  | cut is Some n             = "{head}{body}[cut at line {n}: read lines {n}-{to.min total} for the rest]\n"
+  | _                         = "{head}{body}"
+
+-- What `read` answers for the bytes of `label`.
+pub answer_read : &str -> &Value -> Option (Vec u8) -> Result Reply String
+answer_read label args bytes =
+  range = (range_of args)?
+  | bytes is None   = Err "no such file: {label}"
+  | bytes is Some b =
+    | mime_of label is Some mime =
+      | b.len () > MAX_IMAGE_BYTES = Err "{label}: image of {b.len ()} bytes, over the {MAX_IMAGE_BYTES} limit"
+      | _                          = Ok (Reply {
+        text = "{label} {mime}, {b.len ()} bytes",
+        error = false,
+        image = Some (mime.to_string (), STANDARD.encode (&b)),
+      })
+    | _                          =
+      | label.to_lowercase ().ends_with ".pdf"        = Err "{label}: PDF is not read by vedit yet (Industrial/id_vedit#1)"
+      | (b.iter ().take 8192).any (\c -> *c == 0)     = Err "{label}: binary, {b.len ()} bytes; vedit reads text and images"
+      | _                                             = Ok $ ok_reply $ shown_text label (&b) range
+
+-- edit ------------------------------------------------------------------
+
+pub answer_edit : &str -> &Value -> Option (Vec u8) -> Result Planned String
+answer_edit label args bytes =
+  ops          = (ops_of ((args.get "ops").unwrap_or (&Value::Null)))?
+  (text, hash) = (text_for_edit label bytes)?
+  doc          = doc_of $ &text
+  e            = (applied (&doc) (&ops))?
+  committed doc e hash label
+
+committed : Doc -> Edited -> String -> &str -> Result Planned String
+committed before e hash label = Ok (Planned {
+  bytes = Some $ (text_of $ &e.doc).into_bytes (),
+  before = Some hash,
+  text = summary label (&before) (&e),
+})
+
+-- write -----------------------------------------------------------------
+
+pub answer_write : &str -> &Value -> Option (Vec u8) -> Result Planned String
+answer_write label args bytes =
+  text     = ((args.get "text").and_then (\v -> v.as_str ())).ok_or "write needs text"
+  body     = (text.map (\t -> t.to_string ()))?
+  replaces = (str_arg args "replaces").map (\r -> (r.trim_start_matches MARK).to_string ())
+  lines    = (doc_of $ &body).lines.len ()
+  new_hash = file_hash $ body.as_bytes ()
+  | bytes is None   =
+    | replaces.is_some () = Err "{label} does not exist: leave out replaces to create it"
+    | _                   = Ok (Planned {
+      bytes = Some $ body.into_bytes (),
+      before = None,
+      text = "created {label}: {lines} lines {MARK}{new_hash}\n",
+    })
+  | bytes is Some b =
+    now = file_hash $ &b
+    old = (doc_of $ &String::from_utf8_lossy (&b)).lines.len ()
+    | replaces.is_none ()                 = Err "{label} exists ({old} lines {MARK}{now}): pass replaces={now} to overwrite it, or use edit"
+    | replaces.as_deref () != Some (&now) = Err "{label} changed: it is {MARK}{now} now, not {MARK}{replaces.unwrap_or_default ()}; nothing written"
+    | _                                   = Ok (Planned {
+      bytes = Some $ body.into_bytes (),
+      before = Some now,
+      text = "replaced {label}: {old} -> {lines} lines {MARK}{new_hash}\n",
+    })
+
+-- symbol ----------------------------------------------------------------
+
+pub answer_symbol : &str -> &str -> &Value -> Option (Vec u8) -> Result Planned String
+answer_symbol label path args bytes =
+  name         = (needed args "name" "symbol")?
+  op           = (str_arg args "op").unwrap_or ("show".to_string ())
+  (text, hash) = (text_for_edit label bytes)?
+  doc          = doc_of $ &text
+  spans        = spans_of path (&doc) (&name)
+  line         = (args.get "line").and_then (\v -> v.as_u64 ())
+  picked       = (spans.iter ().filter (\s -> line.is_none_or (\l -> Some s.from == (usize::try_from l).ok ()))).cloned ().collect () : Vec crate::span::Span
+  | spans.is_empty ()  = Err "no definition named {name} in {label}"
+  | picked.is_empty () = Err "no definition named {name} starts at line {line.unwrap_or 0} in {label}: it starts at {starts (&spans)}"
+  | picked.len () > 1  = Err "{picked.len ()} definitions named {name} in {label}, at lines {starts (&picked)}: pass line"
+  | _                  =
+    s     = &picked[0]
+    from  = parse_anchor (&anchor_of s.from (&doc.lines[s.from - 1]))
+    to    = parse_anchor (&anchor_of s.to (&doc.lines[s.to - 1]))
+    new   = lines_of_text $ &(str_arg args "text").unwrap_or_default ()
+    | op == "show"         = Ok $ answered "{label} {s.kind} {name} lines {s.from}-{s.to}\n{shown_range (&doc) s.from s.to}"
+    | op == "replace_body" =
+      e = (applied (&doc) (&[Op::Replace from? to? new].to_vec ()))?
+      committed doc e hash label
+    | op == "insert_after" =
+      e = (applied (&doc) (&[Op::InsertAfter to? new].to_vec ()))?
+      committed doc e hash label
+    | _                    = Err "symbol op is show, replace_body or insert_after, not {op}"
+
+starts : &[crate::span::Span] -> String
+starts spans = ((spans.iter ().map (\s -> s.from.to_string ())).collect () : Vec String).join ", "
+
+-- The effects ------------------------------------------------------------
+
+lifted : given <A: Send + 'static> Result A String -> Effect A String AppEnv
+lifted r =
+  | r is Ok a  = succeed a
+  | r is Err e = fail e
+
+allowed : &'static str -> String -> Effect String String AppEnv
+allowed tool path =
+  p : Need Policy = need ()
+  p.flat_map (move \p -> (p.inner.allow (tool.to_string ()) path).any_env ())
+
+loaded : String -> Effect (Option (Vec u8)) String AppEnv
+loaded path =
+  d : Need Disk = need ()
+  d.flat_map (move \d -> (d.inner.read path).any_env ())
+
+stored : String -> Vec u8 -> Option String -> Effect () String AppEnv
+stored path bytes before =
+  d : Need Disk = need ()
+  d.flat_map (move \d -> (d.inner.write path bytes before).any_env ())
+
+-- The plan carried out: its one write, if it has one, then its answer.
+commit : String -> Planned -> Effect Reply String AppEnv
+commit abs p =
+  text = p.text
+  | p.bytes is None   = succeed $ ok_reply text
+  | p.bytes is Some b = (stored abs b p.before).map (move \_ -> ok_reply text)
+
+-- What a tool decides, given the label the agent used, the resolved path and the bytes there.
+@derive Clone Copy
+data Tool
+  = Read
+  | Edit
+  | Write
+  | Symbol
+
+decided : Tool -> &str -> &str -> &Value -> Option (Vec u8) -> Result Planned String
+decided tool label abs args bytes =
+  | tool is Tool::Edit   = answer_edit label args bytes
+  | tool is Tool::Write  = answer_write label args bytes
+  | _                    = answer_symbol label abs args bytes
+
+audit_name : Tool -> &'static str
+audit_name tool =
+  | tool is Tool::Read   = "vedit:read"
+  | tool is Tool::Edit   = "vedit:edit"
+  | tool is Tool::Write  = "vedit:write"
+  | tool is Tool::Symbol = "vedit:symbol"
+
+-- read keeps its image: the reply is built here, not from a plan.
+run_at : Tool -> String -> Value -> String -> Effect Reply String AppEnv
+run_at tool label args abs =
+  (loaded (abs.clone ())).flat_map (move \bytes -> finished tool label args abs bytes)
+
+finished : Tool -> String -> Value -> String -> Option (Vec u8) -> Effect Reply String AppEnv
+finished tool label args abs bytes =
+  | tool is Tool::Read = lifted $ answer_read (&label) (&args) bytes
+  | _                  =
+    | decided tool (&label) (&abs) (&args) bytes is Ok p    = commit abs p
+    | decided tool (&label) (&abs) (&args) bytes is Err why = fail why
+
+run_tool : Tool -> Value -> Effect Reply String AppEnv
+run_tool tool args =
+  | needed (&args) "path" (audit_name tool) is Err why  = fail why
+  | needed (&args) "path" (audit_name tool) is Ok label =
+    (allowed (audit_name tool) (label.clone ())).flat_map (move \abs -> run_at tool label args abs)
+
+tool_named : &str -> Option Tool
+tool_named name =
+  | name == "read"   = Some Tool::Read
+  | name == "edit"   = Some Tool::Edit
+  | name == "write"  = Some Tool::Write
+  | name == "symbol" = Some Tool::Symbol
+  | _                = None
+
+-- Runs one tool call; every failure is an error reply, never a failed effect.
+pub call : String -> Value -> Effect Reply Never AppEnv
+call name args =
+  ran =
+    | tool_named (&name) is Some t = run_tool t args
+    | _                            = fail "vedit has no tool {name}: read, edit, write, symbol"
+  ran.catch (move \why -> succeed $ err_reply why)
+
+-- The tools as `tools/list` describes them --------------------------------
+
+prop : &str -> &str -> (String, Value)
+prop kind about = (kind.to_string (), Value::from about)
+
+described : &str -> &str -> &str -> (String, Value)
+described name kind about =
+  m = ([prop "type" kind, prop "description" about].to_vec ().into_iter ()).collect () : Map String Value
+  (name.to_string (), Value::Object m)
+
+tool_def : &str -> &str -> Vec (String, Value) -> Vec (&str) -> Value
+tool_def name about props required =
+  needs  = (required.iter ().map (\r -> Value::from (*r))).collect () : Vec Value
+  schema = ([("type".to_string (), Value::from "object"), ("properties".to_string (), Value::Object (props.into_iter ().collect ())), ("required".to_string (), Value::Array needs)].to_vec ().into_iter ()).collect () : Map String Value
+  Value::Object (([("name".to_string (), Value::from name), ("description".to_string (), Value::from about), ("inputSchema".to_string (), Value::Object schema)].to_vec ().into_iter ()).collect ())
+
+ops_schema : (String, Value)
+ops_schema =
+  item = serde_json::from_str "{{\"type\":\"object\",\"properties\":{{\"op\":{{\"enum\":[\"replace\",\"insert_after\",\"delete\"]}},\"from\":{{\"type\":\"string\"}},\"to\":{{\"type\":\"string\"}},\"at\":{{\"type\":\"string\"}},\"text\":{{\"type\":\"string\"}}}},\"required\":[\"op\"]}}" : Result Value serde_json::Error
+  m = ([prop "type" "array", prop "description" "applied together, every anchor as read: replace {{from,to?,text}}, insert_after {{at,text}} (at 0: file start), delete {{from,to?}}", ("items".to_string (), item.unwrap_or (Value::Null))].to_vec ().into_iter ()).collect () : Map String Value
+  ("ops".to_string (), Value::Object m)
+
+pub definitions : Vec Value
+definitions =
+  read_def   = tool_def "read" "Read a file: each line as N#hh|text, the anchor N#hh that edit takes. Header: lines and the file hash write takes. Images come back as images." ([described "path" "string" "the file", described "lines" "string" "N-M, N or N- (default: all, cut at 2000 lines)", described "around" "string" "a line or anchor: 5 lines each side"].to_vec ()) $ ["path"].to_vec ()
+  edit_def   = tool_def "edit" "Edit lines by anchor. A stale anchor refuses the whole call (nothing written) and the reply shows the current lines with fresh anchors. The reply shows the changed lines with fresh anchors." ([described "path" "string" "the file", ops_schema ()].to_vec ()) $ ["path", "ops"].to_vec ()
+  write_def  = tool_def "write" "Create a file, or overwrite one whose hash (from read) is replaces." ([described "path" "string" "the file", described "text" "string" "the whole content", described "replaces" "string" "the current file hash; needed to overwrite"].to_vec ()) $ ["path", "text"].to_vec ()
+  symbol_def = tool_def "symbol" "A definition by name (vctx's code index extractor): show it, replace it whole (replace_body), or insert after it." ([described "path" "string" "the file", described "name" "string" "the definition's name", described "op" "string" "show (default), replace_body, insert_after", described "text" "string" "the new definition, or what to insert", described "line" "integer" "its first line, when the name is defined more than once"].to_vec ()) $ ["path", "name"].to_vec ()
+  [read_def, edit_def, write_def, symbol_def].to_vec ()
+
+-- Tests, on the in-memory capabilities ----------------------------------
+
+@cfg test
+import crate::memory::{World, file, ran, world, writes}
+
+@cfg test
+import crate::anchor::line_hash
+
+@cfg test
+called : &World -> &str -> &str -> Reply
+called w tool json = ran w $ call (tool.to_string ()) ((serde_json::from_str json).expect "json")
+
+test "read: anchored lines, a range, around a line, and the file hash"
+  w    = world (&[("a.txt", "one\ntwo\nthree\n")])
+  all  = called (&w) "read" "{{\"path\":\"a.txt\"}}"
+  hash = file_hash b"one\ntwo\nthree\n"
+  head = "a.txt 3 lines {MARK}{hash}\n"
+  assert! \-> all.text.starts_with (&head) && !all.error \-> "{all.text}"
+  assert! \-> all.text.ends_with (&crate::anchor::shown 3 "three") \-> "{all.text}"
+  part = called (&w) "read" "{{\"path\":\"a.txt\",\"lines\":\"2-3\"}}"
+  assert! \-> part.text.starts_with "a.txt lines 2-3 of 3" && !part.text.contains "|one" \-> "{part.text}"
+  one = called (&w) "read" "{{\"path\":\"a.txt\",\"lines\":\"2\"}}"
+  assert! \-> one.text.contains "|two\n" && !one.text.contains "|three" \-> "{one.text}"
+  tail = called (&w) "read" "{{\"path\":\"a.txt\",\"lines\":\"2-\"}}"
+  assert! \-> tail.text.contains "|three" \-> "{tail.text}"
+  near = called (&w) "read" "{{\"path\":\"a.txt\",\"around\":\"1#zz\"}}"
+  assert! \-> near.text.contains "|one" && near.text.contains "|three" \-> "{near.text}"
+  past = called (&w) "read" "{{\"path\":\"a.txt\",\"lines\":\"9\"}}"
+  assert! \-> past.text.contains "nothing at line 9" \-> "{past.text}"
+
+test "read refuses what it cannot show, and the policy refuses credentials"
+  w = world (&[("b.bin", "a\u{0}b"), ("d.pdf", "%PDF"), ("e.txt", "")])
+  mut it = [("{{\"path\":\"none.txt\"}}", "no such file"), ("{{\"path\":\"b.bin\"}}", "binary"), ("{{\"path\":\"d.pdf\"}}", "PDF"), ("{{\"path\":\".env\"}}", "refused by vctx policy"), ("{{\"path\":\"/etc/x\"}}", "outside"), ("{{}}", "needs path"), ("{{\"path\":\"e.txt\",\"lines\":\"x\"}}", "bad lines"), ("{{\"path\":\"e.txt\",\"lines\":\"3-1\"}}", "bad lines"), ("{{\"path\":\"e.txt\",\"lines\":\"0\"}}", "count from 1"), ("{{\"path\":\"e.txt\",\"lines\":\"x-2\"}}", "bad lines"), ("{{\"path\":\"e.txt\",\"lines\":\"1-x\"}}", "bad lines"), ("{{\"path\":\"e.txt\",\"around\":\"x\"}}", "bad around")].into_iter ()
+  loop
+    Some case = it.next () else break
+    (json, why) = case
+    r = called (&w) "read" json
+    assert! \-> r.error && r.text.contains why \-> "{json}: {r.text}"
+  empty = called (&w) "read" "{{\"path\":\"e.txt\"}}"
+  assert! \-> empty.text.starts_with "e.txt 0 lines" \-> "{empty.text}"
+  none = called (&w) "frob" "{{}}"
+  assert! \-> none.error && none.text.contains "no tool frob"
+
+test "read: an image comes back as image content"
+  w = world (&[("p.png", "\u{89}PNG")])
+  r = called (&w) "read" "{{\"path\":\"p.png\"}}"
+  assert! \-> !r.error && r.text.contains "image/png" \-> "{r.text}"
+  assert_eq! \-> (r.image.clone ()).map (\i -> i.0) \-> Some ("image/png".to_string ())
+  mut it = ["a.jpg", "a.JPEG", "a.gif", "a.webp"].into_iter ()
+  loop
+    Some name = it.next () else break
+    assert! \-> (mime_of name).is_some () \-> "{name}"
+  big = [0u8].repeat (MAX_IMAGE_BYTES + 1)
+  assert! \-> (answer_read "x.png" (&Value::Null) (Some big)).is_err ()
+
+test "read cuts a long file and says where to go on"
+  long = ((1..=2100).map (\n -> "line {n}\n")).collect () : String
+  w    = world (&[("l.txt", long.as_str ())])
+  r    = called (&w) "read" "{{\"path\":\"l.txt\"}}"
+  assert! \-> r.text.contains "[cut at line 2001: read lines 2001-2100 for the rest]" \-> "{r.text.len ()}"
+
+test "edit: changed lines come back with fresh anchors; the file is written once"
+  w   = world (&[("a.txt", "one\ntwo\nthree\n")])
+  ops = "[{{\"op\":\"replace\",\"from\":\"2{MARK}{line_hash "two"}\",\"text\":\"TWO\\nTWO.5\"}}]"
+  r   = called (&w) "edit" (&"{{\"path\":\"a.txt\",\"ops\":{ops}}}")
+  assert! \-> !r.error && r.text.contains (&crate::anchor::anchor_of 3 "TWO.5") \-> "{r.text}"
+  assert_eq! \-> file (&w) "a.txt" \-> Some ("one\nTWO\nTWO.5\nthree\n".to_string ())
+  assert_eq! \-> writes (&w) \-> 1
+
+test "edit: a stale anchor refuses the call and nothing is written"
+  w   = world (&[("a.txt", "one\ntwo\nthree\n")])
+  ops = "[{{\"op\":\"replace\",\"from\":\"1{MARK}{line_hash "one"}\",\"text\":\"ONE\"}},{{\"op\":\"delete\",\"from\":\"2{MARK}{line_hash "three"}\"}}]"
+  r   = called (&w) "edit" (&"{{\"path\":\"a.txt\",\"ops\":{ops}}}")
+  assert! \-> r.error && r.text.contains "stale 2#" && r.text.contains "is at line 3" \-> "{r.text}"
+  assert_eq! \-> file (&w) "a.txt" \-> Some ("one\ntwo\nthree\n".to_string ())
+  assert_eq! \-> writes (&w) \-> 0
+  bad = called (&w) "edit" "{{\"path\":\"a.txt\",\"ops\":[]}}"
+  assert! \-> bad.error
+  missing = called (&w) "edit" "{{\"path\":\"no.txt\",\"ops\":[{{\"op\":\"delete\",\"from\":\"1#ab\"}}]}}"
+  assert! \-> missing.error && missing.text.contains "no such file" \-> "{missing.text}"
+  bin = world (&[("b.txt", "\u{0}")])
+  (bin.files.lock ().expect "lock").insert ("/w/b.txt".to_string ()) ([255u8, 254].to_vec ())
+  utf = called (&bin) "edit" "{{\"path\":\"b.txt\",\"ops\":[{{\"op\":\"delete\",\"from\":\"1#ab\"}}]}}"
+  assert! \-> utf.error && utf.text.contains "not UTF-8" \-> "{utf.text}"
+
+test "write: creates, overwrites only by hash, and refuses a stale hash"
+  w   = world (&[])
+  new = called (&w) "write" "{{\"path\":\"n.txt\",\"text\":\"a\\nb\\n\"}}"
+  assert! \-> !new.error && new.text.starts_with "created n.txt: 2 lines" \-> "{new.text}"
+  again = called (&w) "write" "{{\"path\":\"n.txt\",\"text\":\"c\\n\"}}"
+  assert! \-> again.error && again.text.contains "pass replaces=" \-> "{again.text}"
+  h    = file_hash b"a\nb\n"
+  over = called (&w) "write" (&"{{\"path\":\"n.txt\",\"text\":\"c\\n\",\"replaces\":\"{MARK}{h}\"}}")
+  assert! \-> !over.error && over.text.starts_with "replaced n.txt: 2 -> 1 lines" \-> "{over.text}"
+  stale = called (&w) "write" (&"{{\"path\":\"n.txt\",\"text\":\"d\\n\",\"replaces\":\"{h}\"}}")
+  assert! \-> stale.error && stale.text.contains "changed" \-> "{stale.text}"
+  ghost = called (&w) "write" "{{\"path\":\"g.txt\",\"text\":\"\",\"replaces\":\"00000000\"}}"
+  assert! \-> ghost.error && ghost.text.contains "does not exist"
+  notext = called (&w) "write" "{{\"path\":\"g.txt\"}}"
+  assert! \-> notext.error && notext.text.contains "needs text"
+  assert_eq! \-> file (&w) "n.txt" \-> Some ("c\n".to_string ())
+  assert_eq! \-> writes (&w) \-> 2
+
+test "symbol: show, replace_body and insert_after by name"
+  src  = "fn a() {{\n    1\n}}\n\nfn b() {{\n    2\n}}\n"
+  w    = world (&[("s.rs", src)])
+  show = called (&w) "symbol" "{{\"path\":\"s.rs\",\"name\":\"b\"}}"
+  assert! \-> show.text.starts_with "s.rs fn b lines 5-7\n" && show.text.contains "|    2" \-> "{show.text}"
+  rep = called (&w) "symbol" "{{\"path\":\"s.rs\",\"name\":\"a\",\"op\":\"replace_body\",\"text\":\"fn a() {{ 9 }}\"}}"
+  assert! \-> !rep.error \-> "{rep.text}"
+  assert_eq! \-> file (&w) "s.rs" \-> Some ("fn a() {{ 9 }}\n\nfn b() {{\n    2\n}}\n".to_string ())
+  ins = called (&w) "symbol" "{{\"path\":\"s.rs\",\"name\":\"b\",\"op\":\"insert_after\",\"text\":\"\\nfn c() {{}}\"}}"
+  assert! \-> !ins.error \-> "{ins.text}"
+  assert! \-> (file (&w) "s.rs").unwrap_or_default ().ends_with "}}\n\nfn c() {{}}\n"
+  assert_eq! \-> writes (&w) \-> 2
+
+test "symbol refuses an unknown name, an ambiguous one and an unknown op"
+  src = "fn a() {{}}\nmod m {{\n    fn a() {{}}\n}}\n"
+  w   = world (&[("s.rs", src)])
+  mut it = [("{{\"path\":\"s.rs\",\"name\":\"zz\"}}", "no definition named zz"), ("{{\"path\":\"s.rs\",\"name\":\"a\"}}", "2 definitions named a"), ("{{\"path\":\"s.rs\",\"name\":\"a\",\"line\":2}}", "starts at 1, 3"), ("{{\"path\":\"s.rs\",\"name\":\"m\",\"op\":\"rename\"}}", "not rename"), ("{{\"path\":\"s.rs\"}}", "needs name")].into_iter ()
+  loop
+    Some case = it.next () else break
+    (json, why) = case
+    r = called (&w) "symbol" json
+    assert! \-> r.error && r.text.contains why \-> "{json}: {r.text}"
+  picked = called (&w) "symbol" "{{\"path\":\"s.rs\",\"name\":\"a\",\"line\":3}}"
+  assert! \-> picked.text.starts_with "s.rs fn a lines 3-3" \-> "{picked.text}"
+  assert_eq! \-> writes (&w) \-> 0
+
+-- Property tests over random files: a small deterministic generator (xorshift),
+-- so a failure names its seed and reproduces.
+
+@cfg test
+next_of : u64 -> u64
+next_of s =
+  a = s ^ (s << 13)
+  b = a ^ (a >> 7)
+  b ^ (b << 17)
+
+@cfg test
+below : u64 -> usize -> usize
+below s n = (usize::try_from (s % 1000003)).unwrap_or 0 % n.max 1
+
+-- A file of 1..40 lines drawn from a few words, so lines repeat.
+@cfg test
+random_doc : u64 -> (Doc, u64)
+random_doc seed =
+  words   = ["fn x() {{", "}}", "", "let a = 1;", "    a", "return b", "// note"]
+  mut s   = next_of seed
+  count   = 1 + below s 40
+  mut out = Vec::new () : Vec String
+  mut it = (0..count).into_iter ()
+  loop
+    Some i = it.next () else break
+    s := next_of s
+    word = words[below s (words.len ())]
+    out.push ("{word}{i % 3}")
+  (Doc {
+    lines = out,
+    crlf = false,
+    newline = true,
+  }, s)
+
+test "property: anchors of lines an edit did not touch still hold, shifted by its size"
+  mut seed = 88172645463325252 : u64
+  mut it = (0..500).into_iter ()
+  loop
+    Some _round = it.next () else break
+    (doc, s) = random_doc seed
+    n  = doc.lines.len ()
+    a  = 1 + below s n
+    s2 = next_of s
+    b  = a + below s2 (n - a + 1)
+    s3 = next_of s2
+    k  = below s3 4
+    new = ((0..k).map (\j -> "new {j}")).collect () : Vec String
+    from = (parse_anchor (&anchor_of a (&doc.lines[a - 1]))).expect "anchor"
+    to   = (parse_anchor (&anchor_of b (&doc.lines[b - 1]))).expect "anchor"
+    e    = (applied (&doc) (&[Op::Replace from to new].to_vec ())).expect "applied"
+    mut lines = (1..=n).into_iter ()
+    loop
+      Some i = lines.next () else break
+      | i < a =
+        kept = (parse_anchor (&anchor_of i (&doc.lines[i - 1]))).expect "anchor"
+        assert! \-> crate::anchor::holds (&e.doc) (&kept) \-> "seed {seed}: line {i} before the edit"
+      | i > b =
+        moved = (parse_anchor (&anchor_of (i + k - (b - a + 1)) (&doc.lines[i - 1]))).expect "anchor"
+        assert! \-> crate::anchor::holds (&e.doc) (&moved) \-> "seed {seed}: line {i} after the edit"
+    seed := next_of s3
+
+test "property: any stale anchor refuses the whole call, and nothing is written"
+  mut seed = 2463534242 : u64
+  mut it = (0..300).into_iter ()
+  loop
+    Some _round = it.next () else break
+    (doc, s) = random_doc seed
+    n     = doc.lines.len ()
+    line  = 1 + below s (n + 3)
+    s2    = next_of s
+    now   = (doc.lines.get (line - 1)).map (\l -> line_hash l)
+    pick  = (String::from_utf8 ([crate::anchor::ALPHABET[below s2 32], crate::anchor::ALPHABET[below (next_of s2) 32]].to_vec ())).expect "hash"
+    | now != Some (pick.clone ()) =
+      text = text_of $ &doc
+      w    = world (&[("r.txt", text.as_str ())])
+      good = anchor_of 1 (&doc.lines[0])
+      ops  = "[{{\"op\":\"replace\",\"from\":\"{good}\",\"text\":\"x\"}},{{\"op\":\"insert_after\",\"at\":\"{line}{MARK}{pick}\",\"text\":\"y\"}}]"
+      r    = called (&w) "edit" (&"{{\"path\":\"r.txt\",\"ops\":{ops}}}")
+      assert! \-> r.error && r.text.starts_with "refused: " \-> "seed {seed}: {r.text}"
+      assert_eq! \-> writes (&w) \-> 0 \-> "seed {seed}"
+      assert_eq! \-> file (&w) "r.txt" \-> Some text \-> "seed {seed}"
+    seed := next_of s2
