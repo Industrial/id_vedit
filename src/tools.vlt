@@ -597,18 +597,26 @@ tool_def name about props required =
   schema = ([("type".to_string (), Value::from "object"), ("properties".to_string (), Value::Object (props.into_iter ().collect ())), ("required".to_string (), Value::Array needs)].to_vec ().into_iter ()).collect () : Map String Value
   Value::Object (([("name".to_string (), Value::from name), ("description".to_string (), Value::from about), ("inputSchema".to_string (), Value::Object schema)].to_vec ().into_iter ()).collect ())
 
+typed : &str -> &str -> (String, Value)
+typed name kind = (name.to_string (), Value::Object (([prop "type" kind].to_vec ().into_iter ()).collect ()))
+
+-- The definitions are sent once per session and cached, so every byte is paid
+-- for in each session: they say only what a model needs to call them right. The
+-- fields of an op are in the edit description, not repeated as a schema.
 ops_schema : (String, Value)
 ops_schema =
-  item = serde_json::from_str "{{\"type\":\"object\",\"properties\":{{\"op\":{{\"enum\":[\"replace\",\"insert_after\",\"delete\"]}},\"from\":{{\"type\":\"string\"}},\"to\":{{\"type\":\"string\"}},\"at\":{{\"type\":\"string\"}},\"text\":{{\"type\":\"string\"}},\"first\":{{\"type\":\"string\"}},\"last\":{{\"type\":\"string\"}},\"old\":{{\"type\":\"string\"}},\"after\":{{\"type\":\"string\"}}}},\"required\":[\"op\"]}}" : Result Value serde_json::Error
-  m = ([prop "type" "array", prop "description" "applied together; line numbers as read showed them, each with the exact text it names: replace {{from,to?,first,last?,text}} (or old: the whole range), insert_after {{at,after,text}} (at 0: file start, no after), delete {{from,to?,first,last?}}", ("items".to_string (), item.unwrap_or (Value::Null))].to_vec ().into_iter ()).collect () : Map String Value
+  m = ([prop "type" "array", ("items".to_string (), serde_json::json!({ "type": "object" }))].to_vec ().into_iter ()).collect () : Map String Value
   ("ops".to_string (), Value::Object m)
+
+op_enum : (String, Value)
+op_enum = ("op".to_string (), serde_json::json!({ "enum": ["show", "replace_body", "insert_after"] }))
 
 pub definitions : Vec Value
 definitions =
-  read_def   = tool_def "read" "Read a file as N<TAB>text lines (cut at 2000), images as images, PDFs as text (pages), notebooks as cells." ([described "path" "string" "the file", described "lines" "string" "N-M, N or N-", described "around" "string" "a line: 5 lines each side", described "pages" "string" "PDF pages N-M (20 at most)", described "anchors" "boolean" "lines as N#hh|text with a file hash header"].to_vec ()) $ ["path"].to_vec ()
-  edit_def   = tool_def "edit" "Edit lines by number: as read showed them (even after other edits) or as the file is now (a search found them, no read needed). Each op names the exact text of its first and last line (first, last; one line: first) or the whole range (old); insert_after names the line it follows (after). Any text that is not the file's there refuses the whole call (nothing written) and the reply shows the lines now. N#hh anchors also work." ([described "path" "string" "the file", ops_schema ()].to_vec ()) $ ["path", "ops"].to_vec ()
-  write_def  = tool_def "write" "Create a file, or overwrite one you have read (or whose hash is replaces)." ([described "path" "string" "the file", described "text" "string" "the whole content", described "replaces" "string" "the current file hash"].to_vec ()) $ ["path", "text"].to_vec ()
-  symbol_def = tool_def "symbol" "A definition by name (vctx's code index extractor): show it, replace it whole (replace_body), or insert after it." ([described "path" "string" "the file", described "name" "string" "the definition's name", described "op" "string" "show (default), replace_body, insert_after", described "text" "string" "the new definition, or what to insert", described "line" "integer" "its first line, when the name is defined more than once"].to_vec ()) $ ["path", "name"].to_vec ()
+  read_def   = tool_def "read" "Read a file as N<TAB>text lines (2000 max); images, PDFs, notebooks too." ([typed "path" "string", described "lines" "string" "N-M", described "around" "string" "N: 5 lines each side", described "pages" "string" "PDF N-M", typed "anchors" "boolean"].to_vec ()) $ ["path"].to_vec ()
+  edit_def   = tool_def "edit" "Edit by line number (from read or a search). ops apply together: replace{{from,to?,first,last?,text}}, insert_after{{at,after,text}} (at 0: start), delete{{from,to?,first,last?}}. first/last: exact text of lines from/to (one line: first), or old: all of them; after: exact text of line at. A mismatch refuses all and shows the lines." ([typed "path" "string", ops_schema ()].to_vec ()) $ ["path", "ops"].to_vec ()
+  write_def  = tool_def "write" "Create or overwrite a file (overwrite: read it first or pass replaces=hash)." ([typed "path" "string", typed "text" "string", typed "replaces" "string"].to_vec ()) $ ["path", "text"].to_vec ()
+  symbol_def = tool_def "symbol" "A definition by name: show it, or replace_body / insert_after with text." ([typed "path" "string", typed "name" "string", op_enum (), typed "text" "string", described "line" "integer" "its first line, if the name repeats"].to_vec ()) $ ["path", "name"].to_vec ()
   [read_def, edit_def, write_def, symbol_def].to_vec ()
 
 -- Tests, on the in-memory capabilities ----------------------------------
