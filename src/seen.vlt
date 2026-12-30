@@ -163,6 +163,25 @@ resolved seen doc now ops =
       out.push (Op::Delete x y)
   Ok out
 
+-- A bare line number taken as it stands: line `n` of the file now (no view).
+-- Used when the op names its text, which then is the check.
+as_is : &Doc -> &Anchor -> Anchor
+as_is doc a =
+  | bare a && a.line <= doc.lines.len () = fresh doc a.line
+  | _                                    = a.clone ()
+
+-- The ops with every bare line number taken as it stands in the file now.
+pub literal : &Doc -> &[Op] -> Vec Op
+literal doc ops =
+  mut out = Vec::new () : Vec Op
+  mut it = ops.iter ()
+  loop
+    Some op = it.next () else break
+    | op is Op::Replace a b text   = out.push (Op::Replace (as_is doc a) (as_is doc b) (text.clone ()))
+    | op is Op::InsertAfter a text = out.push (Op::InsertAfter (as_is doc a) (text.clone ()))
+    | op is Op::Delete a b         = out.push (Op::Delete (as_is doc a) (as_is doc b))
+  out
+
 -- The store: one `Seen` per file (resolved path), shared by every call.
 @derive Clone
 pub data Store

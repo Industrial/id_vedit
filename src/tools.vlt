@@ -22,7 +22,7 @@ import crate::notebook::notebook_text
 import crate::ops::{CONTEXT, Edited, Op, anchors_of, applied, lines_of_text, ops_of, summary}
 import crate::pdf::pdf_text
 import crate::ports::{AppEnv, Disk, Mind, Policy}
-import crate::seen::{Miss, Seen, bare, resolved, viewed, wrote}
+import crate::seen::{Miss, Seen, bare, literal, resolved, viewed, wrote}
 import crate::span::spans_of
 import crate::verify::{Mismatch, checks_of, verified}
 
@@ -322,16 +322,13 @@ hunk_head l =
 
 -- A line number that does not name a line now: refused, with the lines
 -- around where it went (shown, so a view) when it changed.
-missed : &str -> Doc -> String -> &Seen -> Miss -> Result Planned String
-missed label doc hash seen miss =
+changed : &str -> Doc -> String -> &Seen -> usize -> usize -> Result Planned String
+changed label doc hash seen l at =
   total = doc.lines.len ()
-  | miss is Miss::Unread l      = Err "line {l} of {label} was not shown to you: read it first (or give N#hh anchors from read with anchors)"
-  | miss is Miss::Backwards a b = Err "the range {a}-{b} ends before it starts"
-  | miss is Miss::Changed l at  =
-    from = (at.saturating_sub CONTEXT).max 1
-    to   = (at + CONTEXT).min total
-    | total == 0 = Err "line {l} changed since you read it: {label} is empty now; nothing written"
-    | _          = Ok (Planned {
+  from  = (at.saturating_sub CONTEXT).max 1
+  to    = (at + CONTEXT).min total
+  | total == 0 = Err "line {l} changed since you read it: {label} is empty now; nothing written"
+  | _          = Ok (Planned {
       bytes = None,
       before = None,
       text = "refused: line {l} changed since you read it; nothing written. Lines {from}-{to} now:\n{joined_plain (&doc.lines) from to}",
@@ -345,6 +342,7 @@ mismatched : &str -> Doc -> String -> &Seen -> Mismatch -> Result Planned String
 mismatched label doc hash seen m =
   | m is Mismatch::Missing i what = Err "op {i}: an op by line number gives {what}; nothing written"
   | m is Mismatch::Differs i a b  = Ok $ refused_now "refused: op {i}: lines {a}-{b} of {label} are not the text you gave; nothing written." doc hash seen a b
+  | m is Mismatch::Beyond i l n   = Err "op {i}: line {l} is past the end of {label} ({n} lines); nothing written"
 
 -- A refusal and the lines around a..=b as they are now (at most 25), kept as a view.
 refused_now : String -> Doc -> String -> &Seen -> usize -> usize -> Planned
@@ -365,12 +363,28 @@ answer_edit label abs args bytes seen =
   (text, hash) = (text_for_edit label bytes)?
   doc          = doc_of $ &text
   numbers      = ops.iter ().any (\op -> (anchors_of op).iter ().any bare)
+  checks       = checks_of ((args.get "ops").unwrap_or (&Value::Null))
   placed       = resolved seen (&doc) (&hash) (&ops)
-  | placed is Err miss = missed label doc hash seen miss
-  | placed is Ok fixed =
-    check = verified (&doc) (&ops) (&fixed) (&checks_of ((args.get "ops").unwrap_or (&Value::Null)))
-    | check is Err m = mismatched label doc hash seen m
-    | _              = done label abs doc hash seen numbers fixed
+  through      = (placed.as_ref ().ok ()).filter (\f -> (verified (&doc) (&ops) f (&checks)).is_ok ())
+  direct       = literal (&doc) (&ops)
+  as_said      = verified (&doc) (&ops) (&direct) (&checks)
+  | through is Some fixed = done label abs doc hash seen numbers (fixed.clone ())
+  | as_said.is_ok ()      = done label abs doc hash seen numbers direct
+  | _                     =
+    view = placed.map (\fixed -> (verified (&doc) (&ops) (&fixed) (&checks)).err ().unwrap_or (Mismatch::Differs 1 1 1))
+    refusal label doc hash seen view as_said
+
+-- Why nothing was written. A range that ends before it starts says so; ops
+-- placed through what read showed say which text is not there (`placed`); otherwise a
+-- missing text is named, a changed line is shown, and a text not at the
+-- numbers given shows the lines there.
+refusal : &str -> Doc -> String -> &Seen -> Result Mismatch Miss -> Result () Mismatch -> Result Planned String
+refusal label doc hash seen placed as_said =
+  | placed is Err (Miss::Backwards a b) = Err "the range {a}-{b} ends before it starts"
+  | placed is Ok m                      = mismatched label doc hash seen m
+  | as_said is Err (Mismatch::Missing i what) = mismatched label doc hash seen (Mismatch::Missing i what)
+  | placed is Err (Miss::Changed l at)  = changed label doc hash seen l at
+  | _                                   = mismatched label doc hash seen (as_said.err ().unwrap_or (Mismatch::Differs 1 1 1))
 
 -- The ops applied and the reply: line counts (by line number), or the
 -- budgeted summary with fresh anchors (by anchor).
@@ -592,7 +606,7 @@ ops_schema =
 pub definitions : Vec Value
 definitions =
   read_def   = tool_def "read" "Read a file as N<TAB>text lines (cut at 2000), images as images, PDFs as text (pages), notebooks as cells." ([described "path" "string" "the file", described "lines" "string" "N-M, N or N-", described "around" "string" "a line: 5 lines each side", described "pages" "string" "PDF pages N-M (20 at most)", described "anchors" "boolean" "lines as N#hh|text with a file hash header"].to_vec ()) $ ["path"].to_vec ()
-  edit_def   = tool_def "edit" "Edit lines by the numbers read showed, even after other edits. Each op names the exact text of its first and last line (first, last; one line: first) or the whole range (old); insert_after names the line it follows (after). Any text that is not the file's there, or a line changed since read, refuses the whole call (nothing written) and the reply shows the lines now. N#hh anchors also work." ([described "path" "string" "the file", ops_schema ()].to_vec ()) $ ["path", "ops"].to_vec ()
+  edit_def   = tool_def "edit" "Edit lines by number: as read showed them (even after other edits) or as the file is now (a search found them, no read needed). Each op names the exact text of its first and last line (first, last; one line: first) or the whole range (old); insert_after names the line it follows (after). Any text that is not the file's there refuses the whole call (nothing written) and the reply shows the lines now. N#hh anchors also work." ([described "path" "string" "the file", ops_schema ()].to_vec ()) $ ["path", "ops"].to_vec ()
   write_def  = tool_def "write" "Create a file, or overwrite one you have read (or whose hash is replaces)." ([described "path" "string" "the file", described "text" "string" "the whole content", described "replaces" "string" "the current file hash"].to_vec ()) $ ["path", "text"].to_vec ()
   symbol_def = tool_def "symbol" "A definition by name (vctx's code index extractor): show it, replace it whole (replace_body), or insert after it." ([described "path" "string" "the file", described "name" "string" "the definition's name", described "op" "string" "show (default), replace_body, insert_after", described "text" "string" "the new definition, or what to insert", described "line" "integer" "its first line, when the name is defined more than once"].to_vec ()) $ ["path", "name"].to_vec ()
   [read_def, edit_def, write_def, symbol_def].to_vec ()
@@ -714,17 +728,19 @@ test "edit by line numbers: lands on the lines read showed, even after other edi
   assert_eq! \-> file (&w) "a.txt" \-> Some ("one\none.5\ntwo\nTHREE-FOUR\n".to_string ())
   assert_eq! \-> writes (&w) \-> 2
 
-test "edit by line numbers: a changed line refuses and shows the lines now; unread lines are refused"
+test "edit by line numbers: a changed line refuses and shows the lines now; a missing or wrong text refuses"
   w = world (&[("a.txt", "one\ntwo\nthree\n")])
-  unread = called (&w) "edit" "{{\"path\":\"a.txt\",\"ops\":[{{\"op\":\"delete\",\"from\":\"2\"}}]}}"
-  assert! \-> unread.error && unread.text.contains "was not shown to you" \-> "{unread.text}"
+  bare_op = called (&w) "edit" "{{\"path\":\"a.txt\",\"ops\":[{{\"op\":\"delete\",\"from\":\"2\"}}]}}"
+  assert! \-> bare_op.error && bare_op.text.contains "gives first and last" \-> "{bare_op.text}"
+  wrong = called (&w) "edit" "{{\"path\":\"a.txt\",\"ops\":[{{\"op\":\"delete\",\"from\":\"2\",\"first\":\"one\"}}]}}"
+  assert! \-> wrong.error && wrong.text.contains "lines 2-2 of a.txt are not the text you gave" && wrong.text.contains "2\ttwo" \-> "{wrong.text}"
+  past = called (&w) "edit" "{{\"path\":\"a.txt\",\"ops\":[{{\"op\":\"insert_after\",\"at\":\"9\",\"after\":\"x\",\"text\":\"y\"}}]}}"
+  assert! \-> past.error && past.text.contains "op 1: line 9 is past the end of a.txt (3 lines)" \-> "{past.text}"
   _r = called (&w) "read" "{{\"path\":\"a.txt\",\"lines\":\"1-2\"}}"
-  beyond = called (&w) "edit" "{{\"path\":\"a.txt\",\"ops\":[{{\"op\":\"delete\",\"from\":\"3\"}}]}}"
-  assert! \-> beyond.error && beyond.text.contains "line 3 of a.txt was not shown" \-> "{beyond.text}"
   back = called (&w) "edit" "{{\"path\":\"a.txt\",\"ops\":[{{\"op\":\"delete\",\"from\":\"2\",\"to\":\"1\"}}]}}"
   assert! \-> back.error && back.text.contains "ends before it starts" \-> "{back.text}"
   (w.files.lock ().expect "lock").insert ("/w/a.txt".to_string ()) (b"one\nTWO\nthree\n".to_vec ())
-  stale = called (&w) "edit" "{{\"path\":\"a.txt\",\"ops\":[{{\"op\":\"delete\",\"from\":\"2\"}}]}}"
+  stale = called (&w) "edit" "{{\"path\":\"a.txt\",\"ops\":[{{\"op\":\"delete\",\"from\":\"2\",\"first\":\"two\"}}]}}"
   assert! \-> stale.error && stale.text.starts_with "refused: line 2 changed since you read it" && stale.text.contains "2\tTWO" \-> "{stale.text}"
   assert_eq! \-> writes (&w) \-> 0
   -- The refusal showed lines 1-3 as they are now: line 2 now means TWO.
@@ -733,7 +749,7 @@ test "edit by line numbers: a changed line refuses and shows the lines now; unre
   assert_eq! \-> file (&w) "a.txt" \-> Some ("one\nthree\n".to_string ())
   (w.files.lock ().expect "lock").insert ("/w/a.txt".to_string ()) (Vec::new ())
   _r2 = called (&w) "read" "{{\"path\":\"a.txt\",\"lines\":\"1\"}}"
-  emptied = called (&w) "edit" "{{\"path\":\"a.txt\",\"ops\":[{{\"op\":\"delete\",\"from\":\"1\"}}]}}"
+  emptied = called (&w) "edit" "{{\"path\":\"a.txt\",\"ops\":[{{\"op\":\"delete\",\"from\":\"1\",\"first\":\"one\"}}]}}"
   assert! \-> emptied.error && emptied.text.contains "is empty now" \-> "{emptied.text}"
 
 test "edit with anchors: the reply is no longer than the built-in's; the file is written once"
@@ -1006,6 +1022,12 @@ test "edit by line number: a miscount or a missing text is refused, never writte
   assert! \-> !old.error \-> "{old.text}"
   assert_eq! \-> file (&w) "a.txt" \-> Some ("one\n23\n".to_string ())
 
+@cfg test
+read_unless : &World -> bool -> ()
+read_unless w skip =
+  _r = (!skip).then (\-> called w "read" "{{\"path\":\"p.txt\"}}")
+  ()
+
 test "property: a wrong line number never writes unless the file has the named text there"
   mut seed = 1442695040888963407 : u64
   mut wrote_somewhere = 0 : usize
@@ -1021,7 +1043,8 @@ test "property: a wrong line number never writes unless the file has the named t
     shift = below s3 7
     text = text_of $ &doc
     w = world (&[("p.txt", text.as_str ())])
-    _r = called (&w) "read" "{{\"path\":\"p.txt\"}}"
+    -- A third of the rounds never read the file (lines found by a search).
+    read_unless (&w) (round % 3 == 0)
     -- The agent means a..=b but sends numbers off by shift - 3 (0: right).
     x = (a + shift).saturating_sub 3
     y = (b + shift).saturating_sub 3
@@ -1053,3 +1076,27 @@ test "property: a wrong line number never writes unless the file has the named t
       })) \-> "seed {seed}"
     seed := next_of s3
   assert! \-> wrote_somewhere > 50 \-> "{wrote_somewhere}"
+
+test "edit by line number with its text is written though no read showed it: a search, the built-in Read, or numbers after an earlier edit"
+  w = world (&[("a.txt", "a\nb\nc\nd\n")])
+  r1 = called (&w) "edit" "{{\"path\":\"a.txt\",\"ops\":[{{\"op\":\"replace\",\"from\":\"2\",\"first\":\"b\",\"text\":\"B\"}}]}}"
+  assert! \-> !r1.error \-> "{r1.text}"
+  assert_eq! \-> file (&w) "a.txt" \-> Some ("a\nB\nc\nd\n".to_string ())
+  r2 = called (&w) "edit" "{{\"path\":\"a.txt\",\"ops\":[{{\"op\":\"insert_after\",\"at\":\"1\",\"after\":\"a\",\"text\":\"X\"}}]}}"
+  assert! \-> !r2.error \-> "{r2.text}"
+  -- Numbers as a search shows them after that edit: c is line 4 now.
+  r3 = called (&w) "edit" "{{\"path\":\"a.txt\",\"ops\":[{{\"op\":\"delete\",\"from\":\"4\",\"to\":\"5\",\"old\":\"c\\nd\"}}]}}"
+  assert! \-> !r3.error \-> "{r3.text}"
+  assert_eq! \-> file (&w) "a.txt" \-> Some ("a\nX\nB\n".to_string ())
+
+test "edit after the file changed outside: numbers from a search after the change are taken when their text is there"
+  w = world (&[("a.txt", "a\nb\nc\n")])
+  _r = called (&w) "read" "{{\"path\":\"a.txt\"}}"
+  (w.files.lock ().expect "lock").insert ("/w/a.txt".to_string ()) (b"Z\na\nb\nc\n".to_vec ())
+  r = called (&w) "edit" "{{\"path\":\"a.txt\",\"ops\":[{{\"op\":\"replace\",\"from\":\"3\",\"first\":\"b\",\"text\":\"B\"}}]}}"
+  assert! \-> !r.error \-> "{r.text}"
+  assert_eq! \-> file (&w) "a.txt" \-> Some ("Z\na\nB\nc\n".to_string ())
+  -- Numbers as read showed them (before the change) still mean those lines.
+  s = called (&w) "edit" "{{\"path\":\"a.txt\",\"ops\":[{{\"op\":\"replace\",\"from\":\"3\",\"first\":\"c\",\"text\":\"C\"}}]}}"
+  assert! \-> !s.error \-> "{s.text}"
+  assert_eq! \-> file (&w) "a.txt" \-> Some ("Z\na\nB\nC\n".to_string ())

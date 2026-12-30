@@ -20,7 +20,11 @@ what each `read` showed (the view) for the session; a line diff from that file
 to the file now says where the lines went. A line that changed since it was
 shown refuses the whole call, nothing is written, and the reply shows the
 lines there now (a new view), so the agent can retry without reading again.
-A line no `read` showed is refused.
+Numbers need no `read` at all: line numbers found by a search (grep, the built-in
+Read, a compiler message) work too, because each op names its text (below).
+The view is tried first, so numbers as `read` showed them keep their meaning
+after edits; when the text is not there, the numbers are taken as they stand
+in the file now, and the edit is written if the text is there.
 
 A number alone could name the wrong line and still land, when the agent
 miscounts on lines that did not change. So every op by line number also names
