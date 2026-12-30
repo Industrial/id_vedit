@@ -1,36 +1,104 @@
--- The real capabilities: stdout, stderr and the exit status. Plus the program
--- edge: one layer that provides them, and `start`, which runs the program and
--- returns the status it set.
---
--- This is the only file that touches the machine. Its tests run against the
--- real machine; the program is tested on in-memory capabilities in `app.vlt`.
+-- The real capabilities: files on disk, vctx's policy, the process's streams
+-- and exit status; plus `start`, the program on them. This is the only file
+-- that touches the machine. Its tests run against the real machine (a scratch
+-- directory); the program is tested on in-memory capabilities.
 
-import std::io::Write
+import std::io::{BufRead, Write}
+import std::path::Path
 import std::process::ExitCode
 import std::sync::Arc
-import std::sync::atomic::{AtomicU8, Ordering}
+import std::sync::atomic::{AtomicU8, AtomicU64, Ordering}
 
-import id_effect::{Effect, Layer, Never, sync}
+import id_effect::{Effect, Layer, Never, fail, succeed, suspend, sync}
+import vctx::policy::{Verdict, refusal, verdict}
 
+import crate::anchor::file_hash
 import crate::app::program
-import crate::ports::{AppEnv, Exit, Exiting, Printer, Stderr, Stdout, env}
+import crate::ports::{AppEnv, Console, Disk, Files, Guard, Policy, Terminal, env}
 
 -- A program that dies (a panic) never sets a status: it exits with this.
 pub const DIED : u8 = 101
 
+lifted : given <A: Send + 'static> Result A String -> Effect A String
+lifted r =
+  | r is Ok a  = succeed a
+  | r is Err e = fail e
+
+-- The bytes of a file; None when there is no file there.
+pub bytes_at : &str -> Result (Option (Vec u8)) String
+bytes_at path =
+  | std::fs::read path is Ok b  = Ok $ Some b
+  | std::fs::read path is Err e =
+    | e.kind () == std::io::ErrorKind::NotFound = Ok None
+    | _                                         = Err "{path}: {e}"
+
+-- Temporary names next to the target, unique within the process.
+counter : AtomicU64
+counter = AtomicU64::new 0
+
+-- Writes `bytes` to `path` whole: a temporary file in the same directory,
+-- given the old file's mode, then renamed over it. Refused when the file is
+-- not what it was when read (`before`, its hash; None: it must not exist).
+pub write_atomic : &str -> &[u8] -> Option String -> Result () String
+write_atomic path bytes before =
+  now = ((bytes_at path)?).map (\b -> file_hash (&b))
+  | now != before =
+    | now.is_none () = Err "{path} was removed since it was read; nothing written"
+    | _              = Err "{path} changed since it was read; read it again; nothing written"
+  | _             =
+    p    = Path::new path
+    dir  = ((p.parent ()).filter (\d -> !d.as_os_str ().is_empty ())).unwrap_or (Path::new ".")
+    name = ((p.file_name ()).map (\n -> n.to_string_lossy ().to_string ())).unwrap_or_default ()
+    | before.is_none () = ((std::fs::create_dir_all dir).map_err (\e -> "{dir.display ()}: {e}"))?
+    tmp  = dir.join ".{name}.vedit-{std::process::id ()}-{counter.fetch_add 1 Ordering::SeqCst}"
+    done = put_at (&tmp) p bytes (before.is_some ())
+    -- Gone after a rename; left behind by a failed write: removed either way.
+    (std::fs::remove_file $ &tmp).ok ()
+    done
+
+put_at : &Path -> &Path -> &[u8] -> bool -> Result () String
+put_at tmp p bytes existed =
+  ((std::fs::write tmp bytes).map_err (\e -> "{tmp.display ()}: {e}"))?
+  | existed =
+    mode = ((std::fs::metadata p).map_err (\e -> "{p.display ()}: {e}"))?
+    ((std::fs::set_permissions tmp (mode.permissions ())).map_err (\e -> "{tmp.display ()}: {e}"))?
+  ((std::fs::rename tmp p).map_err (\e -> "{p.display ()}: {e}"))?
+  Ok (())
+
+data LiveDisk = LiveDisk
+
+instance Files LiveDisk
+  read : &Self -> String -> Effect (Option (Vec u8)) String
+  read it path = suspend $ move \-> lifted (bytes_at (&path))
+  write : &Self -> String -> Vec u8 -> Option String -> Effect () String
+  write it path bytes before = suspend $ move \-> lifted (write_atomic (&path) (&bytes) before)
+
+-- vctx's policy for this session, and its audit log.
+pub data LiveGuard
+  policy vctx::policy::Policy
+  cwd    String
+  audit  String
+
+-- The decision, audited as vctx audits its own: the tool, the decision, the path, never contents.
+pub judged : &vctx::policy::Policy -> &str -> &str -> &str -> &str -> Result String String
+judged policy cwd audit tool path =
+  v = verdict policy cwd path
+  | &v is Verdict::Allowed abs =
+    vctx::audit::append audit (&vctx::audit::line_of (vctx::audit::now ()) tool "served" (&[abs.clone ()].to_vec ()) "")
+    Ok abs.clone ()
+  | _                          =
+    vctx::audit::append audit (&vctx::audit::line_of (vctx::audit::now ()) tool "refused" (&[path.to_string ()].to_vec ()) (&refusal (&v)))
+    Err $ refusal $ &v
+
+instance Guard LiveGuard
+  allow : &Self -> String -> String -> Effect String String
+  allow it tool path =
+    policy = it.policy.clone ()
+    cwd    = it.cwd.clone ()
+    audit  = it.audit.clone ()
+    suspend $ move \-> lifted (judged (&policy) (&cwd) (&audit) (&tool) (&path))
+
 -- Written whole; a closed pipe is not worth a panic.
-data StdoutPrinter = StdoutPrinter
-
-instance Printer StdoutPrinter
-  print : &Self -> String -> Effect () Never
-  print it text = sync $ move \-> written (std::io::stdout ().lock ()) text
-
-data StderrPrinter = StderrPrinter
-
-instance Printer StderrPrinter
-  print : &Self -> String -> Effect () Never
-  print it text = sync $ move \-> written (std::io::stderr ().lock ()) text
-
 written : given <W: Write> W -> String -> ()
 written sink text =
   mut sink = sink
@@ -38,45 +106,136 @@ written sink text =
   (sink.flush ()).ok ()
   ()
 
--- The status, kept for `start` to return.
-data LiveExit
+read_line : Option String
+read_line =
+  mut line = String::new ()
+  n = ((std::io::stdin ().lock ()).read_line (&mut line)).unwrap_or 0
+  | n == 0 = None
+  | _      = Some line
+
+data LiveTerminal
   code (Arc AtomicU8)
 
-instance Exiting LiveExit
+instance Terminal LiveTerminal
+  line : &Self -> Effect (Option String) Never
+  line it = sync $ move \-> read_line ()
+  input : &Self -> Effect String Never
+  input it = sync $ move \-> (std::io::read_to_string (std::io::stdin ())).unwrap_or_default ()
+  print : &Self -> String -> Effect () Never
+  print it text = sync $ move \-> written (std::io::stdout ().lock ()) text
+  warn : &Self -> String -> Effect () Never
+  warn it text = sync $ move \-> written (std::io::stderr ().lock ()) text
   exit : &Self -> u8 -> Effect () Never
   exit it code =
     kept = Arc::clone $ &it.code
     sync $ move \-> kept.store code Ordering::SeqCst
 
--- The live environment, its status kept in `code`.
-pub layer : Arc AtomicU8 -> Layer AppEnv Never
-layer code = Layer::succeed $ env (Stdout {
-  inner = Arc::new StdoutPrinter,
-}) (Stderr {
-  inner = Arc::new StderrPrinter,
-}) (Exit {
-  inner = Arc::new (LiveExit {
+env_of : &str -> Option String
+env_of key = (std::env::var key).ok ().filter (\v -> !v.is_empty ())
+
+-- The policy vctx itself would use in this working directory (its policy file,
+-- if any; the audit log denied; the working directory a root).
+pub guard_of : &str -> &str -> Result LiveGuard String
+guard_of home cwd =
+  audit  = vctx::audit::default_path home (env_of "VCTX_AUDIT") (env_of "XDG_STATE_HOME")
+  policy = (vctx::app::loaded home cwd (&audit))?
+  Ok (LiveGuard {
+    policy,
+    cwd = cwd.to_string (),
+    audit,
+  })
+
+pub layer : LiveGuard -> Arc AtomicU8 -> Layer AppEnv Never
+layer guard code = Layer::succeed $ env (Disk {
+  inner = Arc::new LiveDisk,
+}) (Policy {
+  inner = Arc::new guard,
+}) (Console {
+  inner = Arc::new (LiveTerminal {
     code,
   }),
 })
 
--- The program, on the live environment, with this process's arguments.
+-- The program, on the live environment, with this process's arguments. A
+-- policy that cannot be loaded stops vedit (fail closed), as it stops vctx.
 pub start : ExitCode
 start =
-  code = Arc::new $ AtomicU8::new DIED
-  args = ((std::env::args_os ()).skip 1).map (\a -> a.to_string_lossy ().into_owned ())
-  _ran = ((program (args.collect ())).provide_layer (layer (Arc::clone $ &code))).block_on ()
-  ExitCode::from $ code.load Ordering::SeqCst
+  args = (((std::env::args_os ()).skip 1).map (\a -> a.to_string_lossy ().into_owned ())).collect () : Vec String
+  home = (env_of "HOME").unwrap_or_default ()
+  cwd  = ((std::env::current_dir ()).map (\d -> d.to_string_lossy ().to_string ())).unwrap_or_default ()
+  | guard_of (&home) (&cwd) is Err why  =
+    eprintln! \-> "vedit: policy: {why}"
+    ExitCode::from 2
+  | guard_of (&home) (&cwd) is Ok guard =
+    code = Arc::new $ AtomicU8::new DIED
+    _ran = ((program args).provide_layer (layer guard (Arc::clone $ &code))).block_on ()
+    ExitCode::from $ code.load Ordering::SeqCst
 
-test "the live capabilities print and keep the status"
-  out = (StdoutPrinter.print (String::new ())).block_on ()
-  assert! \-> matches!(out, id_effect::Exit::Success(()))
-  err = (StderrPrinter.print (String::new ())).block_on ()
-  assert! \-> matches!(err, id_effect::Exit::Success(()))
+@cfg test
+import std::os::unix::fs::PermissionsExt
+
+@cfg test
+scratch : &str -> String
+scratch tag =
+  dir = (std::env::temp_dir ()).join "vedit-live-{tag}-{std::process::id ()}"
+  (std::fs::remove_dir_all $ &dir).ok ()
+  (std::fs::create_dir_all $ &dir).ok ()
+  dir.to_string_lossy ().to_string ()
+
+test "a write is atomic, keeps the mode, and is refused when the file moved on"
+  dir  = scratch "write"
+  path = "{dir}/sub/a.txt"
+  assert_eq! \-> bytes_at (&path) \-> Ok None
+  assert_eq! \-> write_atomic (&path) b"one\n" None \-> Ok (())
+  assert_eq! \-> bytes_at (&path) \-> Ok (Some (b"one\n".to_vec ()))
+  (std::fs::set_permissions (&path) (std::fs::Permissions::from_mode 489)).expect "chmod"
+  old = file_hash b"one\n"
+  assert_eq! \-> write_atomic (&path) b"two\n" (Some (old.clone ())) \-> Ok (())
+  assert_eq! \-> ((std::fs::metadata (&path)).expect "meta").permissions ().mode () & 511 \-> 489
+  stale = write_atomic (&path) b"three\n" (Some old)
+  assert! \-> (stale.unwrap_err ()).contains "changed since it was read"
+  again = write_atomic (&path) b"x\n" None
+  assert! \-> again.is_err ()
+  gone = write_atomic (&"{dir}/none.txt") b"x\n" (Some (file_hash b"x"))
+  assert! \-> (gone.unwrap_err ()).contains "removed"
+  leftovers = ((std::fs::read_dir (&"{dir}/sub")).expect "dir").count ()
+  assert_eq! \-> leftovers \-> 1
+  assert! \-> (bytes_at (&dir)).is_err ()
+
+test "the live policy is vctx's: credentials refused and audited, the work tree served"
+  dir   = scratch "policy"
+  (std::fs::create_dir_all (&"{dir}/proj")).ok ()
+  (std::fs::write (&"{dir}/proj/.env") "K=1\n").ok ()
+  audit = "{dir}/audit.jsonl"
+  p     = (vctx::app::loaded (&dir) (&"{dir}/proj") (&audit)).expect "policy"
+  ok    = judged (&p) (&"{dir}/proj") (&audit) "vedit:read" "a.txt"
+  assert_eq! \-> ok \-> Ok "{dir}/proj/a.txt"
+  no = judged (&p) (&"{dir}/proj") (&audit) "vedit:edit" ".env"
+  assert! \-> (no.unwrap_err ()).contains "refused by vctx policy"
+  log = (std::fs::read_to_string (&audit)).expect "audit"
+  assert! \-> log.contains "\"decision\":\"refused\"" && log.contains "vedit:edit" && !log.contains "K=1" \-> "{log}"
+  g = guard_of (&dir) (&"{dir}/proj")
+  assert! \-> g.is_ok ()
+
+test "the live capabilities: disk, guard and terminal as effects"
+  dir  = scratch "caps"
+  path = "{dir}/c.txt"
+  w    = (LiveDisk.write (path.clone ()) (b"c\n".to_vec ()) None).block_on ()
+  assert! \-> matches!(w, id_effect::Exit::Success(()))
+  r = (LiveDisk.read (path.clone ())).block_on ()
+  assert! \-> matches!(r, id_effect::Exit::Success(Some(_)))
+  guard = (guard_of (&dir) (&dir)).expect "guard"
+  a     = (guard.allow ("vedit:read".to_string ()) (path.clone ())).block_on ()
+  assert! \-> matches!(a, id_effect::Exit::Success(_))
   code = Arc::new $ AtomicU8::new DIED
-  kept = LiveExit {
+  t    = LiveTerminal {
     code = Arc::clone $ &code,
   }
-  set = (kept.exit 3).block_on ()
+  printed = (t.print (String::new ())).block_on ()
+  assert! \-> matches!(printed, id_effect::Exit::Success(()))
+  warned = (t.warn (String::new ())).block_on ()
+  assert! \-> matches!(warned, id_effect::Exit::Success(()))
+  set = (t.exit 3).block_on ()
   assert! \-> matches!(set, id_effect::Exit::Success(()))
   assert_eq! \-> code.load Ordering::SeqCst \-> 3
+  _layer = layer guard code
