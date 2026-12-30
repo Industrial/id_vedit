@@ -1,0 +1,189 @@
+-- Anchors (pure). A line's anchor is its number and a two-letter hash of its
+-- text, `12#qk`; `read` shows each line as `12#qk|text`. The hash depends on
+-- that one line only, so an edit elsewhere leaves it alone, and an edit can
+-- check every anchor it is given against the file as it is now.
+--
+-- A file is read as a `Doc`: its lines without their endings, whether it used
+-- CRLF, and whether it ended in a newline, so a rewrite keeps all three.
+
+import vctx::index::fnv
+
+-- 32 symbols: two of them are 10 bits, one in 1024 that a changed line keeps its hash.
+-- Between a line number and its hash.
+pub const MARK : char = '#'
+
+pub const ALPHABET : &[u8] = b"abcdefghijkmnpqrstuvwxyz23456789"
+
+@derive Debug Clone PartialEq Eq
+pub data Doc
+  pub lines   (Vec String)
+  pub crlf    bool
+  pub newline bool
+
+-- The text, as lines. An empty text has none; a final newline ends the last line.
+pub doc_of : &str -> Doc
+doc_of text =
+  newline = text.ends_with '\n'
+  body    = (text.strip_suffix '\n').unwrap_or text
+  lines =
+    | text.is_empty () = Vec::new ()
+    | _                = ((body.split '\n').map (\l -> ((l.strip_suffix '\r').unwrap_or l).to_string ())).collect ()
+  Doc {
+    lines,
+    crlf = text.contains "\r\n",
+    newline,
+  }
+
+-- The text again, with the endings it had. A file that had no lines and gets
+-- some ends in a newline.
+pub text_of : &Doc -> String
+text_of doc =
+  end =
+    | doc.crlf = "\r\n"
+    | _        = "\n"
+  mut out = doc.lines.join end
+  | doc.newline && !(doc.lines.is_empty ()) = out.push_str end
+  out
+
+symbol : u64 -> u64 -> char
+symbol h shift = char::from (ALPHABET[(usize::try_from ((h >> shift) & 31)).unwrap_or 0])
+
+-- FNV-1a, its bits mixed (the splitmix64 finaliser): FNV alone leaves the
+-- high bits of short inputs alike ("b" and "c" would share a hash).
+pub mixed : &[u8] -> u64
+mixed bytes =
+  h0 = fnv bytes
+  h1 = (h0 ^ (h0 >> 33)).wrapping_mul 18397679294719823053
+  h2 = (h1 ^ (h1 >> 33)).wrapping_mul 14181476777654086739
+  h2 ^ (h2 >> 33)
+
+-- The two-letter hash of a line's text.
+pub line_hash : &str -> String
+line_hash line =
+  h = mixed $ line.as_bytes ()
+  [symbol h 59, symbol h 54].iter ().collect ()
+
+nibble : u64 -> u32 -> char
+nibble h i = char::from (b"0123456789abcdef"[(usize::try_from ((h >> (60 - 4 * i)) & 15)).unwrap_or 0])
+
+-- The hash of a whole file, 8 hex digits: what `write` takes as `replaces`.
+pub file_hash : &[u8] -> String
+file_hash bytes =
+  h = mixed bytes
+  ((0..8).map (\i -> nibble h i)).collect ()
+
+pub anchor_of : usize -> &str -> String
+anchor_of n line = "{n}{MARK}{line_hash line}"
+
+-- One line as `read` shows it.
+pub shown : usize -> &str -> String
+shown n line = "{n}{MARK}{line_hash line}|{line}\n"
+
+-- Lines `from..=to` (1-based, clamped to the file) as `read` shows them.
+pub shown_range : &Doc -> usize -> usize -> String
+shown_range doc from to =
+  last  = to.min (doc.lines.len ())
+  first = from.max 1
+  mut out = String::new ()
+  | first <= last =
+    mut it = (first..=last).into_iter ()
+    loop
+      Some n = it.next () else break
+      out.push_str (&shown n (&doc.lines[n - 1]))
+  out
+
+-- An anchor as an agent gives it: `N#hh`, or the whole shown line `N#hh|text`.
+-- `0` is the start of the file (for insert_after) and has no hash.
+@derive Debug Clone PartialEq Eq
+pub data Anchor
+  pub line usize
+  pub hash String
+
+pub parse_anchor : &str -> Result Anchor String
+parse_anchor spelled =
+  head = (((spelled.split '|').next ()).unwrap_or "").trim ()
+  | head == "0" || head == "0#" = Ok (Anchor {
+    line = 0,
+    hash = String::new (),
+  })
+  | _                           =
+    bad    = "bad anchor {spelled}: use N#hh as read shows it"
+    (n, h) = (head.split_once '#').unwrap_or ("", "")
+    parsed = (n.trim ().parse () : Result usize std::num::ParseIntError).unwrap_or 0
+    | parsed == 0 || h.chars ().count () != 2 = Err bad
+    | _                                       = Ok (Anchor {
+      line = parsed,
+      hash = h.to_string (),
+    })
+
+-- Whether the anchor names the line it says, in the file as it is now.
+pub holds : &Doc -> &Anchor -> bool
+holds doc a =
+  | a.line == 0               = a.hash.is_empty ()
+  | a.line > doc.lines.len () = false
+  | _                         = line_hash (&doc.lines[a.line - 1]) == a.hash
+
+-- The lines (1-based) whose hash is `hash`, nearest to `near` first, at most `most`.
+pub found_at : &Doc -> &str -> usize -> usize -> Vec usize
+found_at doc hash near most =
+  mut hits = Vec::new () : Vec (usize, usize)
+  mut it = doc.lines.iter ().enumerate ().into_iter ()
+  loop
+    Some il = it.next () else break
+    (i, line) = il
+    | line_hash line == hash = hits.push (((i + 1).abs_diff near, i + 1))
+  hits.sort ()
+  ((hits.into_iter ().take most).map (\p -> p.1)).collect ()
+
+test "a doc keeps its line endings and its final newline"
+  mut it = ["", "a", "a\n", "a\nb", "a\r\nb\r\n", "\n", "\n\n", "x\n\ny\n"].into_iter ()
+  loop
+    Some t = it.next () else break
+    assert_eq! \-> text_of (&doc_of t) \-> t
+  assert_eq! \-> (doc_of "a\r\nb\r\n").lines \-> ["a".to_string (), "b".to_string ()].to_vec ()
+  assert_eq! \-> (doc_of "").lines.len () \-> 0
+  assert_eq! \-> (doc_of "\n").lines \-> [String::new ()].to_vec ()
+  grown = Doc {
+    lines = ["x".to_string ()].to_vec (),
+    crlf = false,
+    newline = false,
+  }
+  assert_eq! \-> text_of (&grown) \-> "x"
+
+test "hashes: two letters per line, eight hex digits per file"
+  h = line_hash "fn main() {{"
+  assert_eq! \-> h.chars ().count () \-> 2
+  assert! \-> h.bytes ().all (\b -> ALPHABET.contains (&b))
+  assert_eq! \-> line_hash "fn main() {{" \-> h
+  assert_eq! \-> (file_hash b"abc").len () \-> 8
+  assert! \-> file_hash b"abc" != file_hash b"abd"
+  ax = "3{MARK}{line_hash "x"}"
+  assert_eq! \-> anchor_of 3 "x" \-> ax
+  sx = "3{MARK}{line_hash "x"}|x\n"
+  assert_eq! \-> shown 3 "x" \-> sx
+
+test "anchors parse as N#hh, the shown line, or 0; anything else is refused"
+  a = (parse_anchor "12#qk").expect "anchor"
+  assert_eq! \-> a.line \-> 12
+  assert_eq! \-> a.hash \-> "qk"
+  assert_eq! \-> parse_anchor "12#qk|fn main" \-> Ok a
+  assert_eq! \-> (parse_anchor "0").expect "start" \-> Anchor {
+    line = 0,
+    hash = String::new (),
+  }
+  mut it = ["12", "x#qk", "0#qk", "12#q", "12#qkz", ""].into_iter ()
+  loop
+    Some bad = it.next () else break
+    assert! \-> (parse_anchor bad).is_err () \-> "{bad}"
+
+test "an anchor holds on its own line only"
+  d  = doc_of "a\nb\nc\n"
+  b2 = (parse_anchor (&anchor_of 2 "b")).expect "anchor"
+  assert! \-> holds (&d) (&b2)
+  assert! \-> !(holds (&d) (&(parse_anchor (&anchor_of 3 "b")).expect "anchor"))
+  assert! \-> !(holds (&d) (&(parse_anchor (&anchor_of 9 "b")).expect "anchor"))
+  assert! \-> holds (&d) (&(parse_anchor "0").expect "start")
+  bc = "{shown 2 "b"}{shown 3 "c"}"
+  assert_eq! \-> shown_range (&d) 2 9 \-> bc
+  assert_eq! \-> shown_range (&d) 5 9 \-> ""
+  assert_eq! \-> found_at (&d) (&line_hash "c") 1 3 \-> [3].to_vec ()

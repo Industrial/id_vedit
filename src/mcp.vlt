@@ -1,0 +1,145 @@
+-- The MCP wire over stdio: JSON-RPC 2.0, one message per line, as vctx speaks
+-- it. `incoming` is pure: one line in, either the answer line or a tool call
+-- to run. `respond` runs the call (tools.vlt) and writes its result: text
+-- content, plus image content for an image `read`.
+
+import id_effect::{Effect, Never, succeed}
+import serde_json::{Map, Value}
+
+import crate::ports::AppEnv
+import crate::tools::{Reply, call, definitions}
+
+pub const PROTOCOL : &str = "2025-06-18"
+
+-- A request line longer than this is refused unread.
+pub const MAX_MESSAGE_BYTES : usize = 16777216
+
+pub const INSTRUCTIONS : &str = "vedit reads and edits files by anchor. read shows each line as N#hh|text; edit takes those anchors (replace, insert_after, delete, several per call, all against the file as read) and refuses the whole call if any anchor is stale, showing fresh ones. write creates a file or overwrites one by its hash. symbol shows, replaces or inserts after a definition by name. Every path goes through the vctx policy. They replace the built-in Read, Edit and Write."
+
+pair : &str -> Value -> (String, Value)
+pair k v = (k.to_string (), v)
+
+object_of : Vec (String, Value) -> Value
+object_of pairs = Value::Object (pairs.into_iter ().collect () : Map String Value)
+
+reply : Value -> Value -> String
+reply id result = (object_of $ [pair "jsonrpc" (Value::from "2.0"), pair "id" id, pair "result" result].to_vec ()).to_string ()
+
+failure : Value -> i64 -> String -> String
+failure id code message =
+  err = object_of $ [pair "code" (Value::from code), pair "message" $ Value::from message].to_vec ()
+  (object_of $ [pair "jsonrpc" (Value::from "2.0"), pair "id" id, pair "error" err].to_vec ()).to_string ()
+
+initialized : &Value -> Value
+initialized params =
+  version = (((params.get "protocolVersion").and_then (\v -> v.as_str ())).unwrap_or PROTOCOL).to_string ()
+  info    = object_of $ [pair "name" (Value::from "vedit"), pair "version" $ Value::from $ env! \-> "CARGO_PKG_VERSION"].to_vec ()
+  tools   = object_of $ [pair "listChanged" (Value::Bool false)].to_vec ()
+  caps    = object_of $ [pair "tools" tools].to_vec ()
+  object_of $ [pair "protocolVersion" (Value::from version), pair "capabilities" caps, pair "serverInfo" info, pair "instructions" $ Value::from INSTRUCTIONS].to_vec ()
+
+-- What one line asks for.
+@derive Debug Clone PartialEq
+pub data Incoming
+  = Silent
+  | Answer String
+  | Call Value String Value
+
+called : Value -> &Value -> Incoming
+called id params =
+  | (params.get "name").and_then (\v -> v.as_str ()) is Some name =
+    empty = Value::Object $ Map::new ()
+    args  = (params.get "arguments").unwrap_or (&empty)
+    Incoming::Call id (name.to_string ()) (args.clone ())
+  | _                                                             = Incoming::Answer $ failure id (-32602) $ "tools/call needs a name".to_string ()
+
+asked : Value -> &str -> &Value -> Incoming
+asked id method params =
+  | method == "initialize" = Incoming::Answer $ reply id $ initialized params
+  | method == "ping"       = Incoming::Answer $ reply id $ Value::Object $ Map::new ()
+  | method == "tools/list" = Incoming::Answer $ reply id $ object_of $ [pair "tools" (Value::Array $ definitions ())].to_vec ()
+  | method == "tools/call" = called id params
+  | _                      = Incoming::Answer $ failure id (-32601) "method not found: {method}"
+
+pub incoming : &str -> Incoming
+incoming line =
+  text = line.trim ()
+  | text.is_empty ()                = Incoming::Silent
+  | text.len () > MAX_MESSAGE_BYTES = Incoming::Answer $ failure Value::Null (-32600) $ "message too large".to_string ()
+  | _                               =
+    parsed = serde_json::from_str text : Result Value serde_json::Error
+    | parsed is Err e  = Incoming::Answer $ failure Value::Null (-32700) "parse error: {e}"
+    | parsed is Ok msg =
+      method = (((msg.get "method").and_then (\m -> m.as_str ())).unwrap_or "").to_string ()
+      null   = Value::Null
+      params = (msg.get "params").unwrap_or (&null)
+      | msg.get "id" is None                       = Incoming::Silent
+      | method.is_empty ()                         = Incoming::Silent
+      | msg.get "id" is Some id                    = asked (id.clone ()) (&method) params
+      | _                                          = Incoming::Silent
+
+-- A tool's reply as a tools/call result.
+pub result_of : &Reply -> Value
+result_of r =
+  text = object_of $ [pair "type" (Value::from "text"), pair "text" $ Value::from (r.text.clone ())].to_vec ()
+  mut content = [text].to_vec ()
+  | &r.image is Some (mime, encoded) = content.push (object_of $ [pair "type" (Value::from "image"), pair "data" (Value::from (encoded.clone ())), pair "mimeType" $ Value::from (mime.clone ())].to_vec ())
+  object_of $ [pair "content" (Value::Array content), pair "isError" $ Value::Bool r.error].to_vec ()
+
+-- One incoming line to the line to send back, if any.
+pub respond : String -> Effect (Option String) Never AppEnv
+respond line =
+  | incoming (&line) is Incoming::Call id name args = (call name args).map (move \r -> Some $ reply id $ result_of $ &r)
+  | incoming (&line) is Incoming::Answer out        = succeed $ Some out
+  | _                                               = succeed None
+
+@cfg test
+parsed : &str -> Value
+parsed text = (serde_json::from_str text).expect "json"
+
+@cfg test
+answer_of : &str -> Value
+answer_of line =
+  | incoming line is Incoming::Answer out = parsed $ &out
+  | _                                     = Value::Null
+
+test "initialize echoes the protocol and offers tools; notifications get no answer"
+  v = answer_of "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{\"protocolVersion\":\"2025-03-26\"}}}}"
+  assert_eq! \-> v["id"] \-> 1
+  assert_eq! \-> v["result"]["protocolVersion"] \-> "2025-03-26"
+  assert_eq! \-> v["result"]["serverInfo"]["name"] \-> "vedit"
+  assert_eq! \-> incoming "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}}" \-> Incoming::Silent
+  assert_eq! \-> incoming "{{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{{}}}}" \-> Incoming::Silent
+  assert_eq! \-> incoming "  " \-> Incoming::Silent
+
+test "tools/list names the four tools with object schemas"
+  v     = answer_of "{{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"method\":\"tools/list\"}}"
+  tools = (v["result"]["tools"].as_array ().expect "tools").clone ()
+  names = (tools.iter ().map (\t -> t["name"].as_str ().unwrap_or "")).collect () : Vec (&str)
+  assert_eq! \-> names \-> ["read", "edit", "write", "symbol"].to_vec ()
+  assert! \-> tools.iter ().all (\t -> t["inputSchema"]["type"] == "object")
+  assert_eq! \-> tools[1]["inputSchema"]["properties"]["ops"]["type"] \-> "array"
+
+test "a call is handed on with its arguments; bad input is a protocol error"
+  c = incoming "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":\"read\",\"arguments\":{{\"path\":\"a\"}}}}}}"
+  assert_eq! \-> c \-> Incoming::Call (Value::from 2) ("read".to_string ()) (parsed "{{\"path\":\"a\"}}")
+  bare = incoming "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":\"read\"}}}}"
+  assert_eq! \-> bare \-> Incoming::Call (Value::from 2) ("read".to_string ()) (parsed "{{}}")
+  assert_eq! \-> (answer_of "{{nope")["error"]["code"] \-> -32700
+  assert_eq! \-> (answer_of "{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"resources/list\"}}")["error"]["code"] \-> -32601
+  assert_eq! \-> (answer_of "{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{{}}}}")["error"]["code"] \-> -32602
+  assert_eq! \-> (answer_of "{{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"ping\"}}")["result"] \-> Value::Object $ Map::new ()
+  big = "x".repeat (MAX_MESSAGE_BYTES + 1)
+  assert_eq! \-> (answer_of (&big))["error"]["code"] \-> -32600
+
+test "results: text content, an image after it, and the error flag"
+  plain = result_of (&crate::tools::err_reply ("no".to_string ()))
+  assert_eq! \-> plain["isError"] \-> true
+  assert_eq! \-> plain["content"][0]["text"] \-> "no"
+  pic = result_of (&Reply {
+    text = "a.png".to_string (),
+    error = false,
+    image = Some ("image/png".to_string (), "AAAA".to_string ()),
+  })
+  assert_eq! \-> pic["content"][1]["type"] \-> "image"
+  assert_eq! \-> pic["content"][1]["mimeType"] \-> "image/png"

@@ -4,7 +4,9 @@
 #![allow(
     clippy::needless_borrow,
     clippy::needless_borrows_for_generic_args,
-    clippy::while_let_on_iterator
+    clippy::while_let_on_iterator,
+    clippy::unnecessary_to_owned,
+    clippy::useless_conversion
 )]
 
 macro_rules! voltaic {
@@ -15,4 +17,4 @@ macro_rules! voltaic {
     )*};
 }
 
-voltaic!(cli);
+voltaic!(cli, tokens);

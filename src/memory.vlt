@@ -1,0 +1,170 @@
+-- In-memory capabilities, for the tests: files in a map, a policy that serves
+-- `/w/**` and refuses `.env` files, and a terminal that records what it was
+-- given. Compiled for tests only (lib.rs).
+
+import std::collections::{BTreeMap, VecDeque}
+import std::sync::{Arc, Mutex, PoisonError}
+
+import id_effect::{Effect, Layer, Never, fail, run_test, succeed, suspend, sync}
+
+import crate::anchor::file_hash
+import crate::ports::{AppEnv, Console, Disk, Files, Guard, Policy, Terminal, env}
+
+pub type Shared a = Arc (Mutex a)
+
+held : given <T: Clone> &Shared T -> T
+held cell = (cell.lock ().unwrap_or_else PoisonError::into_inner).clone ()
+
+lifted : given <A: Send + 'static> Result A String -> Effect A String
+lifted r =
+  | r is Ok a  = succeed a
+  | r is Err e = fail e
+
+data MemFiles
+  files  (Shared (BTreeMap String (Vec u8)))
+  writes (Shared usize)
+
+-- A write as the live one does it: refused when the file is not what it was read as.
+put : &Shared (BTreeMap String (Vec u8)) -> &Shared usize -> String -> Vec u8 -> Option String -> Result () String
+put files writes path bytes before =
+  mut map = files.lock ().unwrap_or_else PoisonError::into_inner
+  now = (map.get (&path)).map (\b -> file_hash b)
+  | now != before =
+    Err "{path} changed since it was read; nothing written"
+  | _             =
+    map.insert path bytes
+    mut n = writes.lock ().unwrap_or_else PoisonError::into_inner
+    *n += 1
+    Ok (())
+
+instance Files MemFiles
+  read : &Self -> String -> Effect (Option (Vec u8)) String
+  read it path =
+    kept = Arc::clone $ &it.files
+    sync $ move \-> ((held (&kept)).get (&path)).cloned ()
+  write : &Self -> String -> Vec u8 -> Option String -> Effect () String
+  write it path bytes before =
+    files  = Arc::clone $ &it.files
+    writes = Arc::clone $ &it.writes
+    suspend $ move \-> lifted (put (&files) (&writes) path bytes before)
+
+data MemGuard = MemGuard
+
+-- Relative paths are under /w; /w/** is served, any `.env` refused.
+pub judged : &str -> Result String String
+judged path =
+  abs =
+    | path.starts_with '/' = path.to_string ()
+    | _                    = "/w/{path}"
+  | abs.ends_with "/.env" = Err "refused by vctx policy: {abs} matches deny rule **/.env. Credentials are not readable through any agent tool."
+  | !abs.starts_with "/w/" = Err "refused by vctx policy: {abs} is outside the allowed roots"
+  | _                      = Ok abs
+
+instance Guard MemGuard
+  allow : &Self -> String -> String -> Effect String String
+  allow it _tool path = suspend $ move \-> lifted (judged (&path))
+
+data MemTerminal
+  lines (Shared (VecDeque String))
+  input String
+  out   (Shared String)
+  err   (Shared String)
+  code  (Shared (Option u8))
+
+instance Terminal MemTerminal
+  line : &Self -> Effect (Option String) Never
+  line it =
+    kept = Arc::clone $ &it.lines
+    sync $ move \-> (kept.lock ().unwrap_or_else PoisonError::into_inner).pop_front ()
+  input : &Self -> Effect String Never
+  input it =
+    text = it.input.clone ()
+    succeed text
+  print : &Self -> String -> Effect () Never
+  print it text =
+    kept = Arc::clone $ &it.out
+    sync $ move \-> (kept.lock ().unwrap_or_else PoisonError::into_inner).push_str (&text)
+  warn : &Self -> String -> Effect () Never
+  warn it text =
+    kept = Arc::clone $ &it.err
+    sync $ move \-> (kept.lock ().unwrap_or_else PoisonError::into_inner).push_str (&text)
+  exit : &Self -> u8 -> Effect () Never
+  exit it code =
+    kept = Arc::clone $ &it.code
+    sync $ move \-> set_code (&kept) code
+
+set_code : &Shared (Option u8) -> u8 -> ()
+set_code cell code =
+  mut c = cell.lock ().unwrap_or_else PoisonError::into_inner
+  *c := Some code
+  ()
+
+-- A whole in-memory machine: its files, stdin, and what was printed.
+@derive Clone
+pub data World
+  pub files  (Shared (BTreeMap String (Vec u8)))
+  pub writes (Shared usize)
+  pub lines  (Shared (VecDeque String))
+  pub input  String
+  pub out    (Shared String)
+  pub err    (Shared String)
+  pub code   (Shared (Option u8))
+
+pub world : &[(&str, &str)] -> World
+world files = World {
+  files = Arc::new $ Mutex::new $ (files.iter ().map (\f -> ("/w/{f.0}", f.1.as_bytes ().to_vec ()))).collect (),
+  writes = Arc::new $ Mutex::new 0,
+  lines = Arc::new $ Mutex::new $ VecDeque::new (),
+  input = String::new (),
+  out = Arc::new $ Mutex::new $ String::new (),
+  err = Arc::new $ Mutex::new $ String::new (),
+  code = Arc::new $ Mutex::new None,
+}
+
+-- The same world with stdin: `lines` for the server, `input` read whole.
+pub with_stdin : World -> &[&str] -> &str -> World
+with_stdin w lines input = World {
+  lines = Arc::new $ Mutex::new $ (lines.iter ().map (\l -> l.to_string ())).collect (),
+  input = input.to_string (),
+  ...w
+}
+
+pub layer_of : &World -> Layer AppEnv Never
+layer_of w = Layer::succeed $ env (Disk {
+  inner = Arc::new (MemFiles {
+    files = Arc::clone $ &w.files,
+    writes = Arc::clone $ &w.writes,
+  }),
+}) (Policy {
+  inner = Arc::new MemGuard,
+}) (Console {
+  inner = Arc::new (MemTerminal {
+    lines = Arc::clone $ &w.lines,
+    input = w.input.clone (),
+    out = Arc::clone $ &w.out,
+    err = Arc::clone $ &w.err,
+    code = Arc::clone $ &w.code,
+  }),
+})
+
+-- Runs an effect on the world and returns its value.
+pub ran : given <A: Send + 'static> &World -> Effect A Never AppEnv -> A
+ran w eff =
+  exit = run_test $ eff.provide_layer (layer_of w)
+  (exit.into_result ()).expect "the effect succeeds"
+
+-- A file's text now, and how many writes there were.
+pub file : &World -> &str -> Option String
+file w path = ((held (&w.files)).get (&"/w/{path}")).map (\b -> (String::from_utf8_lossy b).to_string ())
+
+pub writes : &World -> usize
+writes w = held $ &w.writes
+
+pub printed : &World -> (String, String, Option u8)
+printed w = (held (&w.out), held (&w.err), held (&w.code))
+
+test "the in-memory disk refuses a write whose file moved on, as the live one does"
+  w = world (&[("a.txt", "x\n")])
+  r = put (&w.files) (&w.writes) ("/w/a.txt".to_string ()) (b"y\n".to_vec ()) None
+  assert! \-> (r.unwrap_err ()).contains "changed since it was read"
+  assert_eq! \-> writes (&w) \-> 0

@@ -1,0 +1,311 @@
+-- `edit` (pure): the ops an agent sends, checked against the file as it is
+-- now and applied all at once, or refused all at once.
+--
+-- Every anchor names the file as it was read: ops never see each other's
+-- shifts. A stale anchor (its line changed, or the file is shorter) refuses
+-- the whole call, and the refusal shows the lines around each stale anchor
+-- with fresh anchors, so the agent can retry without reading the file again.
+
+import serde_json::Value
+
+import crate::anchor::{Anchor, Doc, MARK, anchor_of, file_hash, found_at, holds, parse_anchor, shown, shown_range, text_of}
+
+@cfg test
+import crate::anchor::{doc_of, line_hash}
+
+-- Lines of context a refusal shows on each side of a stale anchor.
+pub const CONTEXT : usize = 2
+
+@derive Debug Clone PartialEq Eq
+pub data Op
+  = Replace Anchor Anchor (Vec String)
+  | InsertAfter Anchor (Vec String)
+  | Delete Anchor Anchor
+
+-- The lines a `text` argument stands for: none for "", else split at newlines
+-- (one final newline is the end of the last line, not another line).
+pub lines_of_text : &str -> Vec String
+lines_of_text text =
+  | text.is_empty () = Vec::new ()
+  | _                = ((((text.strip_suffix '\n').unwrap_or text).split '\n').map (\l -> ((l.strip_suffix '\r').unwrap_or l).to_string ())).collect ()
+
+field : &Value -> &str -> Option String
+field v key = ((v.get key).and_then (\x -> x.as_str ())).map (\s -> s.to_string ())
+
+anchor_field : &Value -> &str -> usize -> Result Anchor String
+anchor_field v key i =
+  spelled = ((field v key).ok_or "op {i}: needs {key}")?
+  parse_anchor $ &spelled
+
+-- One op: `{"op":"replace","from":"N#hh","to":"M#hh","text":"..."}` (`to`
+-- defaults to `from`), `{"op":"insert_after","at":"N#hh","text":"..."}`
+-- (`at` 0 is the start of the file), `{"op":"delete","from":..,"to":..}`.
+op_of : &Value -> usize -> Result Op String
+op_of v i =
+  kind = (field v "op").unwrap_or_default ()
+  text = lines_of_text $ &(field v "text").unwrap_or_default ()
+  | kind == "replace"      =
+    from = (anchor_field v "from" i)?
+    to =
+      | v.get "to" is None = from.clone ()
+      | _                  = (anchor_field v "to" i)?
+    | from.line == 0 = Err "op {i}: replace starts at line 1"
+    | _              = Ok $ Op::Replace from to text
+  | kind == "insert_after" = Ok $ Op::InsertAfter (anchor_field v "at" i)? text
+  | kind == "delete"       =
+    from = (anchor_field v "from" i)?
+    to =
+      | v.get "to" is None = from.clone ()
+      | _                  = (anchor_field v "to" i)?
+    | from.line == 0 = Err "op {i}: delete starts at line 1"
+    | _              = Ok $ Op::Delete from to
+  | _                      = Err "op {i}: op is replace, insert_after or delete, not {kind}"
+
+-- The `ops` argument: an array of ops (or that array as a JSON string).
+pub ops_of : &Value -> Result (Vec Op) String
+ops_of v =
+  parsed =
+    | v.as_str () is Some s = ((serde_json::from_str s).map_err (\e -> "ops: {e}"))?
+    | _                     = v.clone ()
+  list = ((parsed.as_array ()).ok_or ("ops is an array of ops".to_string ()))?
+  | list.is_empty () = Err $ "ops is empty: nothing to do".to_string ()
+  | _                =
+    mut out = Vec::new () : Vec Op
+    mut it = list.iter ().enumerate ().into_iter ()
+    loop
+      Some iv = it.next () else break
+      (i, one) = iv
+      out.push (op_of one (i + 1))?
+    Ok out
+
+anchors_of : &Op -> Vec Anchor
+anchors_of op =
+  | op is Op::Replace a b _   = [a.clone (), b.clone ()].to_vec ()
+  | op is Op::InsertAfter a _ = [a.clone ()].to_vec ()
+  | op is Op::Delete a b      = [a.clone (), b.clone ()].to_vec ()
+
+listed : &[usize] -> String
+listed ns = ((ns.iter ().map (\n -> n.to_string ())).collect () : Vec String).join ", "
+
+-- What a refusal says about one stale anchor: what the line is now, where its
+-- hash is now (a shift), and the lines around it with fresh anchors.
+stale_note : &Doc -> &Anchor -> String
+stale_note doc a =
+  total = doc.lines.len ()
+  moved = found_at doc (&a.hash) a.line 3
+  where_now =
+    | moved.is_empty () = String::new ()
+    | _                 = "; {a.hash} is at line {listed (&moved)}"
+  named = "{a.line}{MARK}{a.hash}"
+  | a.line > total =
+    "stale {named}: the file has {total} lines{where_now}\n{shown_range doc (total.saturating_sub CONTEXT) total}"
+  | _              =
+    "stale {named}: line {a.line} is {anchor_of a.line (&doc.lines[a.line - 1])} now{where_now}\n{shown_range doc (a.line.saturating_sub CONTEXT) (a.line + CONTEXT)}"
+
+-- The refusal for every anchor that does not hold, or None when all do.
+pub staleness : &Doc -> &[Op] -> Option String
+staleness doc ops =
+  mut seen = Vec::new () : Vec Anchor
+  mut out  = String::new ()
+  mut it = ops.iter ().into_iter ()
+  loop
+    Some op = it.next () else break
+    mut it1 = (anchors_of op).into_iter ()
+    loop
+      Some a = it1.next () else break
+      | !(holds doc (&a)) && !(seen.contains (&a)) =
+        out.push_str (&stale_note doc (&a))
+        seen.push a
+  | seen.is_empty () = None
+  | _                = Some "refused: {seen.len ()} stale anchor(s), nothing written\n{out}"
+
+-- An op as a splice of the original lines: [start, end) (0-based) becomes `new`.
+@derive Debug Clone PartialEq Eq
+pub data Splice
+  pub start usize
+  pub end   usize
+  pub new   (Vec String)
+  pub order usize
+
+splice_of : &Op -> usize -> Result Splice String
+splice_of op order =
+  | op is Op::Replace a b text   =
+    | b.line < a.line = Err "op {order + 1}: the range ends at line {b.line}, before line {a.line}"
+    | _               = Ok (Splice {
+      start = a.line - 1,
+      end = b.line,
+      new = text.clone (),
+      order,
+    })
+  | op is Op::InsertAfter a text = Ok (Splice {
+    start = a.line,
+    end = a.line,
+    new = text.clone (),
+    order,
+  })
+  | op is Op::Delete a b         =
+    | b.line < a.line = Err "op {order + 1}: the range ends at line {b.line}, before line {a.line}"
+    | _               = Ok (Splice {
+      start = a.line - 1,
+      end = b.line,
+      new = Vec::new (),
+      order,
+    })
+
+-- What one splice did, in the new file's line numbers.
+@derive Debug Clone PartialEq Eq
+pub data Hunk
+  pub old_from  usize
+  pub old_count usize
+  pub new_from  usize
+  pub new_count usize
+
+-- What an edit produced: the new text, and the hunks.
+@derive Debug Clone PartialEq Eq
+pub data Edited
+  pub doc   Doc
+  pub hunks (Vec Hunk)
+
+-- The splices in file order; ranges that overlap are refused.
+pub ordered : &[Op] -> Result (Vec Splice) String
+ordered ops =
+  mut splices = Vec::new () : Vec Splice
+  mut it = ops.iter ().enumerate ().into_iter ()
+  loop
+    Some io = it.next () else break
+    (i, op) = io
+    splices.push (splice_of op i)?
+  splices.sort_by_key (\s -> (s.start, s.end, s.order))
+  clash = (splices.windows 2).find (\w -> w[1].start < w[0].end)
+  | clash is Some w = Err "ops {w[0].order + 1} and {w[1].order + 1} overlap: send one op per range"
+  | _               = Ok splices
+
+-- The ops applied to `doc`, anchors checked first.
+pub applied : &Doc -> &[Op] -> Result Edited String
+applied doc ops =
+  | staleness doc ops is Some why = Err why
+  | _                             =
+    splices = (ordered ops)?
+    mut lines  = Vec::new () : Vec String
+    mut hunks  = Vec::new () : Vec Hunk
+    mut cursor = 0 : usize
+    mut it = splices.iter ().into_iter ()
+    loop
+      Some s = it.next () else break
+      lines.extend_from_slice (&doc.lines[cursor..s.start])
+      hunks.push (Hunk {
+        old_from = s.start + 1,
+        old_count = s.end - s.start,
+        new_from = lines.len () + 1,
+        new_count = s.new.len (),
+      })
+      lines.extend_from_slice (&s.new)
+      cursor := s.end
+    lines.extend_from_slice (&doc.lines[cursor..doc.lines.len ()])
+    Ok (Edited {
+      doc = Doc {
+        lines,
+        crlf = doc.crlf,
+        newline = doc.newline || doc.lines.is_empty (),
+      },
+      hunks,
+    })
+
+-- The reply to an edit: one header (the new line count and file hash), then
+-- per hunk where it went and the fresh anchors of its new lines, in order. The
+-- agent wrote those lines, so their text is not sent back; for a deletion the
+-- line now in its place is shown whole.
+pub summary : &str -> &Doc -> &Edited -> String
+summary label before e =
+  bytes   = text_of $ &e.doc
+  mut out = "{label}: {before.lines.len ()} -> {e.doc.lines.len ()} lines {MARK}{file_hash (bytes.as_bytes ())}\n"
+  mut it = e.hunks.iter ().into_iter ()
+  loop
+    Some h = it.next () else break
+    out.push_str (&"@ -{h.old_from},{h.old_count} +{h.new_from},{h.new_count}:")
+    | h.new_count == 0 =
+      | h.new_from <= e.doc.lines.len () = out.push_str (&" now {shown h.new_from (&e.doc.lines[h.new_from - 1])}")
+      | _                                = out.push_str " end of file\n"
+    | _                =
+      mut lines = (h.new_from..(h.new_from + h.new_count)).into_iter ()
+      loop
+        Some n = lines.next () else break
+        out.push ' '
+        out.push_str (&anchor_of n (&e.doc.lines[n - 1]))
+      out.push '\n'
+  out
+
+@cfg test
+doc3 : Doc
+doc3 = doc_of "one\ntwo\nthree\n"
+
+@cfg test
+at : usize -> &str -> String
+at n line = anchor_of n line
+
+@cfg test
+ops : &str -> Vec Op
+ops json = (ops_of (&(serde_json::from_str json).expect "json")).expect "ops"
+
+@cfg test
+quoted : String -> String
+quoted s = (Value::from s).to_string ()
+
+test "replace, insert and delete in one call, all against the lines as read"
+  d    = doc3 ()
+  json = "[{{\"op\":\"replace\",\"from\":{quoted (at 1 "one")},\"text\":\"ONE\\n\"}},{{\"op\":\"insert_after\",\"at\":{quoted (at 2 "two")},\"text\":\"two.5\"}},{{\"op\":\"delete\",\"from\":{quoted (at 3 "three")}}}]"
+  e    = (applied (&d) (&ops (&json))).expect "applied"
+  assert_eq! \-> text_of (&e.doc) \-> "ONE\ntwo\ntwo.5\n"
+  assert_eq! \-> e.hunks.len () \-> 3
+  s = summary "a.txt" (&d) (&e)
+  assert! \-> s.starts_with "a.txt: 3 -> 3 lines #" \-> "{s}"
+  assert! \-> s.contains (&anchor_of 3 "two.5") \-> "{s}"
+
+test "insert at the start, into an empty file, and a multi-line replace"
+  d     = doc3 ()
+  first = (applied (&d) (&ops "[{{\"op\":\"insert_after\",\"at\":\"0\",\"text\":\"zero\"}}]")).expect "applied"
+  assert_eq! \-> text_of (&first.doc) \-> "zero\none\ntwo\nthree\n"
+  empty = (applied (&doc_of "") (&ops "[{{\"op\":\"insert_after\",\"at\":\"0\",\"text\":\"a\\nb\"}}]")).expect "applied"
+  assert_eq! \-> text_of (&empty.doc) \-> "a\nb\n"
+  json  = "[{{\"op\":\"replace\",\"from\":{quoted (at 1 "one")},\"to\":{quoted (at 2 "two")},\"text\":\"x\"}}]"
+  r     = (applied (&d) (&ops (&json))).expect "applied"
+  assert_eq! \-> text_of (&r.doc) \-> "x\nthree\n"
+  del   = (applied (&d) (&ops (&"[{{\"op\":\"delete\",\"from\":{quoted (at 1 "one")},\"to\":{quoted (at 3 "three")}}}]"))).expect "applied"
+  assert_eq! \-> text_of (&del.doc) \-> ""
+  sd    = summary "a" (&d) (&del)
+  assert! \-> sd.ends_with "@ -1,3 +1,0: end of file\n" \-> "{sd}"
+  mid   = (applied (&d) (&ops (&"[{{\"op\":\"delete\",\"from\":{quoted (at 2 "two")}}}]"))).expect "applied"
+  now   = " now {shown 2 "three"}"
+  sm    = summary "a" (&d) (&mid)
+  assert! \-> sm.ends_with (&now) \-> "{sm}"
+
+test "a stale anchor refuses the whole call and shows fresh anchors"
+  d     = doc_of "a\nb\nc\nd\ne\n"
+  wrong = "2{MARK}{line_hash "c"}"
+  json  = "[{{\"op\":\"replace\",\"from\":{quoted (at 1 "a")},\"text\":\"A\"}},{{\"op\":\"delete\",\"from\":{quoted (wrong.clone ())}}}]"
+  r     = applied (&d) (&ops (&json))
+  assert! \-> r.is_err ()
+  why = r.unwrap_err ()
+  assert! \-> why.starts_with (&"refused: 1 stale anchor(s), nothing written\nstale {wrong}: line 2 is {at 2 "b"} now; {line_hash "c"} is at line 3") \-> "{why}"
+  assert! \-> why.contains (&shown 4 "d") && !why.contains (&shown 5 "e") \-> "{why}"
+  past = staleness (&d) (&ops (&"[{{\"op\":\"delete\",\"from\":\"9#zz\"}}]"))
+  assert! \-> (past.unwrap_or_default ()).contains "the file has 5 lines" \-> "past"
+
+test "bad ops are refused before anything is checked"
+  d = doc3 ()
+  mut it = ["[]", "{{}}", "[{{\"op\":\"move\"}}]", "[{{\"op\":\"replace\"}}]", "[{{\"op\":\"replace\",\"from\":\"0\"}}]", "[{{\"op\":\"delete\",\"from\":\"0\"}}]", "\"nope\"", "[{{\"op\":\"insert_after\",\"at\":\"x\"}}]"].into_iter ()
+  loop
+    Some bad = it.next () else break
+    assert! \-> (ops_of (&(serde_json::from_str bad).expect "json")).is_err () \-> "{bad}"
+  assert_eq! \-> (ops_of (&Value::from "[{{\"op\":\"delete\",\"from\":\"1#ab\"}}]")).map (\v -> v.len ()) \-> Ok 1
+  back    = (applied (&d) (&ops (&"[{{\"op\":\"replace\",\"from\":{quoted (at 2 "two")},\"to\":{quoted (at 1 "one")},\"text\":\"\"}}]"))).unwrap_err ()
+  assert! \-> back.contains "before line 2" \-> "{back}"
+  over    = (applied (&d) (&ops (&"[{{\"op\":\"replace\",\"from\":{quoted (at 1 "one")},\"to\":{quoted (at 3 "three")},\"text\":\"\"}},{{\"op\":\"insert_after\",\"at\":{quoted (at 2 "two")},\"text\":\"x\"}}]"))).unwrap_err ()
+  assert! \-> over.contains "overlap" \-> "{over}"
+  delback = (applied (&d) (&ops (&"[{{\"op\":\"delete\",\"from\":{quoted (at 2 "two")},\"to\":{quoted (at 1 "one")}}}]"))).unwrap_err ()
+  assert! \-> delback.contains "before line 2" \-> "{delback}"
+
+test "text arguments: empty is no lines, a final newline ends the last line"
+  assert_eq! \-> lines_of_text "" \-> Vec::new () : Vec String
+  assert_eq! \-> lines_of_text "\n" \-> [String::new ()].to_vec ()
+  assert_eq! \-> lines_of_text "a\r\nb\n" \-> ["a".to_string (), "b".to_string ()].to_vec ()

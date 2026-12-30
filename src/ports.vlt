@@ -1,33 +1,46 @@
 -- The capabilities: every way the program touches the world, as a trait whose
 -- methods return an Effect, behind a newtype that is the capability's identity
--- in the environment. `live.vlt` holds the real ones; `app.vlt`'s tests
--- provide in-memory ones through the same traits.
+-- in the environment. `live.vlt` holds the real ones; the tests provide
+-- in-memory ones (`memory.vlt`) through the same traits.
 
 import std::sync::Arc
 
 import id_effect::{Effect, HCons, HNil, Never, caps}
 
--- Where text goes.
-pub class Printer
-  print : &Self -> String -> Effect () Never
+-- Files: the bytes of a file (None: there is none), and a whole-file write.
+-- `before` is the hash (anchor::file_hash) the file had when it was read, or
+-- None for a file that must not exist yet; a write whose file has changed
+-- since is refused, so two writers never silently overwrite each other.
+pub class Files
+  read : &Self -> String -> Effect (Option (Vec u8)) String
+  write : &Self -> String -> Vec u8 -> Option String -> Effect () String
 
--- The status the program exits with.
-pub class Exiting
+-- The path policy: the path to open for one an agent gave (symlinks resolved),
+-- or the refusal it reads. `tool` names the call in the audit log.
+pub class Guard
+  allow : &Self -> String -> String -> Effect String String
+
+-- The process's own streams and exit status.
+pub class Terminal
+  line : &Self -> Effect (Option String) Never
+  input : &Self -> Effect String Never
+  print : &Self -> String -> Effect () Never
+  warn : &Self -> String -> Effect () Never
   exit : &Self -> u8 -> Effect () Never
 
 @derive Clone
-pub newtype Stdout = Stdout
-  pub inner (Arc (dyn Printer + Send + Sync))
+pub newtype Disk = Disk
+  pub inner (Arc (dyn Files + Send + Sync))
 
 @derive Clone
-pub newtype Stderr = Stderr
-  pub inner (Arc (dyn Printer + Send + Sync))
+pub newtype Policy = Policy
+  pub inner (Arc (dyn Guard + Send + Sync))
 
 @derive Clone
-pub newtype Exit = Exit
-  pub inner (Arc (dyn Exiting + Send + Sync))
+pub newtype Console = Console
+  pub inner (Arc (dyn Terminal + Send + Sync))
 
-pub type AppEnv = caps!(Stdout, Stderr, Exit)
+pub type AppEnv = caps!(Disk, Policy, Console)
 
-pub env : Stdout -> Stderr -> Exit -> AppEnv
-env out err exit = HCons (Arc::new out) (HCons (Arc::new err) (HCons (Arc::new exit) HNil))
+pub env : Disk -> Policy -> Console -> AppEnv
+env disk policy console = HCons (Arc::new disk) (HCons (Arc::new policy) (HCons (Arc::new console) HNil))

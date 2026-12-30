@@ -1,42 +1,150 @@
--- The command line, read without touching anything (pure).
+-- The command line (pure): the words after `vedit` to what they ask for.
+--
+--   vedit [mcp]                                   the MCP server on stdio
+--   vedit read PATH [--lines N-M] [--around N]
+--   vedit edit PATH [OPS]                         OPS as JSON; from stdin when left out
+--   vedit write PATH [--replaces HASH]            the text on stdin
+--   vedit symbol PATH NAME [--op OP] [--line N]   the text on stdin unless OP is show
+--
+-- A tool subcommand is the MCP call with the same arguments, so a shell and an
+-- agent get the same answers. Exit 0: done; 2: refused, failed or a bad command line.
 
-pub const USAGE : &str = "usage: vedit [NAME]\n       vedit --version | --help\n\n  Greets NAME (default: world). Replace this program with your tool."
+import serde_json::{Map, Value}
+
+pub const USAGE : &str = "usage: vedit [mcp]                                  the MCP server on stdio\n       vedit read PATH [--lines N-M] [--around N]\n       vedit edit PATH [OPS]                       OPS: a JSON array of ops (stdin when left out)\n       vedit write PATH [--replaces HASH]          the text on stdin\n       vedit symbol PATH NAME [--op show|replace_body|insert_after] [--line N]\n                                                   the text on stdin unless --op show\n       vedit --version | --help\n  exit 0: done; 2: refused, failed or a bad command line"
 
 @derive Debug Clone PartialEq Eq
 pub data Command
-  = Greet String
+  = Serve
   | Help
   | Version
+  | Tool Asked
+
+-- A tool call: the tool, its arguments, and the argument stdin fills, if any.
+@derive Debug Clone PartialEq Eq
+pub data Asked
+  pub tool  String
+  pub args  Value
+  pub stdin (Option String)
+
+positions : &str -> Option (Vec (&'static str))
+positions tool =
+  | tool == "read"   = Some $ ["path"].to_vec ()
+  | tool == "edit"   = Some $ ["path", "ops"].to_vec ()
+  | tool == "write"  = Some $ ["path"].to_vec ()
+  | tool == "symbol" = Some $ ["path", "name"].to_vec ()
+  | _                = None
+
+-- The argument a flag sets, and whether it is a number.
+flag_of : &str -> &str -> Option (&'static str, bool)
+flag_of tool name =
+  | tool == "read" && name == "--lines"      = Some ("lines", false)
+  | tool == "read" && name == "--around"     = Some ("around", false)
+  | tool == "write" && name == "--replaces"  = Some ("replaces", false)
+  | tool == "symbol" && name == "--op"       = Some ("op", false)
+  | tool == "symbol" && name == "--line"     = Some ("line", true)
+  | _                                        = None
+
+valued : &str -> &str -> bool -> Result Value String
+valued name value number =
+  | !number = Ok $ Value::from value
+  | _       =
+    parsed = value.parse () : Result u64 std::num::ParseIntError
+    | parsed is Ok n  = Ok $ Value::from n
+    | parsed is Err _ = Err "{name} needs a number, not {value}"
+
+-- What stdin fills for a call, if anything.
+stdin_of : &str -> &Map String Value -> Option String
+stdin_of tool args =
+  op = ((args.get "op").and_then (\v -> v.as_str ())).unwrap_or "show"
+  | tool == "edit" && !(args.contains_key "ops") = Some $ "ops".to_string ()
+  | tool == "write" || tool == "symbol" && op != "show" = Some $ "text".to_string ()
+  | _                                            = None
+
+-- `vedit <tool> <words>` as a call.
+pub asked_of : &str -> &[String] -> Result Asked String
+asked_of tool words =
+  places = ((positions tool).ok_or "vedit has no tool {tool}")?
+  mut args     = Map::new () : Map String Value
+  mut operands = Vec::new () : Vec String
+  mut it = words.iter ()
+  loop
+    Some word = it.next () else break
+    | word.starts_with "--" && word.len () > 2 =
+      parts = word.split_once '='
+      name  = (parts.map (\p -> p.0)).unwrap_or word
+      f     = ((flag_of tool name).ok_or "vedit {tool} has no flag {name}")?
+      value = (((parts.map (\p -> p.1.to_string ())).or_else (\-> it.next ().cloned ())).ok_or "{name} needs a value")?
+      args.insert (f.0.to_string ()) ((valued name (&value) f.1)?)
+    | _                                        = operands.push (word.clone ())
+  | operands.len () > places.len ()   = Err "vedit {tool} takes at most {places.len ()} arguments: {places.join ", "}"
+  | operands.is_empty ()              = Err "vedit {tool} needs a path"
+  | tool == "symbol" && operands.len () < 2 = Err $ "vedit symbol needs a name".to_string ()
+  | _                                 =
+    mut it = places.into_iter ().zip operands
+    loop
+      Some kv = it.next () else break
+      (k, v) = kv
+      args.insert (k.to_string ()) (Value::from v)
+    stdin = stdin_of tool (&args)
+    Ok (Asked {
+      tool = tool.to_string (),
+      args = Value::Object args,
+      stdin,
+    })
 
 -- The arguments after the program's name.
 pub parse_args : &[String] -> Result Command String
 parse_args args =
   first = (args.first ()).map_or "" (\a -> a.as_str ())
-  | args.len () > 1                    = Err "one NAME at most, not {args.len ()} arguments"
-  | first == "--help" || first == "-h" = Ok Command::Help
-  | first == "--version"               = Ok Command::Version
-  | first.starts_with '-'              = Err "no option named {first}"
-  | first.is_empty ()                  = Ok (Command::Greet ("world".to_string ()))
-  | _                                  = Ok (Command::Greet (first.to_string ()))
-
--- What `Greet` prints.
-pub greeting : &str -> String
-greeting name = "hello, {name}\n"
+  rest  = (args.get (1..args.len ())).unwrap_or (&[])
+  | first.is_empty () || first == "mcp"  =
+    | args.len () > 1 = Err $ "vedit mcp takes no arguments".to_string ()
+    | _               = Ok Command::Serve
+  | first == "--help" || first == "-h"   = Ok Command::Help
+  | first == "--version"                 = Ok Command::Version
+  | positions first is Some _            = Ok $ Command::Tool (asked_of first rest)?
+  | _                                    = Err "vedit has no command {first}"
 
 @cfg test
-words : &[&str] -> Vec String
-words xs = (xs.iter ().map (\s -> s.to_string ())).collect ()
+words : &str -> Vec String
+words line = (line.split_whitespace ().map (\s -> s.to_string ())).collect ()
 
-test "a name, or the world"
-  assert_eq! \-> parse_args (&[]) \-> Ok (Command::Greet ("world".to_string ()))
-  assert_eq! \-> parse_args (&words (&["ada"])) \-> Ok (Command::Greet ("ada".to_string ()))
-  assert_eq! \-> greeting "ada" \-> "hello, ada\n"
+@cfg test
+json : &str -> Value
+json text = (serde_json::from_str text).expect "json"
 
-test "help and version"
-  assert_eq! \-> parse_args (&words (&["--help"])) \-> Ok Command::Help
-  assert_eq! \-> parse_args (&words (&["-h"])) \-> Ok Command::Help
-  assert_eq! \-> parse_args (&words (&["--version"])) \-> Ok Command::Version
+@cfg test
+tool_of : &str -> Asked
+tool_of line =
+  | parse_args (&words line) is Ok (Command::Tool a) = a
+  | _                                               = panic! \-> "not a tool call: {line}"
 
-test "what is refused, and why"
-  assert_eq! \-> parse_args (&words (&["--loud"])) \-> Err ("no option named --loud".to_string ())
-  assert_eq! \-> parse_args (&words (&["a", "b"])) \-> Err ("one NAME at most, not 2 arguments".to_string ())
+test "serve, help and version"
+  assert_eq! \-> parse_args (&[]) \-> Ok Command::Serve
+  assert_eq! \-> parse_args (&words "mcp") \-> Ok Command::Serve
+  assert_eq! \-> parse_args (&words "--help") \-> Ok Command::Help
+  assert_eq! \-> parse_args (&words "-h") \-> Ok Command::Help
+  assert_eq! \-> parse_args (&words "--version") \-> Ok Command::Version
+
+test "each subcommand is its MCP call, stdin filling the text"
+  r = tool_of "read a.rs --lines 3-9 --around=4"
+  assert_eq! \-> r.args \-> json "{{\"path\":\"a.rs\",\"lines\":\"3-9\",\"around\":\"4\"}}"
+  assert_eq! \-> r.stdin \-> None
+  e = tool_of "edit a.rs"
+  assert_eq! \-> e.stdin \-> Some ("ops".to_string ())
+  given_ops = tool_of "edit a.rs []"
+  assert_eq! \-> given_ops.stdin \-> None
+  w = tool_of "write a.rs --replaces 0011aabb"
+  assert_eq! \-> w.args \-> json "{{\"path\":\"a.rs\",\"replaces\":\"0011aabb\"}}"
+  assert_eq! \-> w.stdin \-> Some ("text".to_string ())
+  s = tool_of "symbol a.rs main --op replace_body --line 3"
+  assert_eq! \-> s.args \-> json "{{\"path\":\"a.rs\",\"name\":\"main\",\"op\":\"replace_body\",\"line\":3}}"
+  assert_eq! \-> s.stdin \-> Some ("text".to_string ())
+  assert_eq! \-> (tool_of "symbol a.rs main").stdin \-> None
+
+test "a bad command line is refused, not guessed at"
+  mut it = ["mcp x", "frob", "read", "read a b", "read a --replaces x", "read a --lines", "symbol a", "symbol a b --line x", "write a b"].into_iter ()
+  loop
+    Some line = it.next () else break
+    assert! \-> (parse_args (&words line)).is_err () \-> "{line}"

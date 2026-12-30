@@ -1,162 +1,132 @@
--- The program over the capabilities in `ports.vlt`. Every decision is a plain
--- function (`outcome`); the effects only print and set the exit status, so the
--- tests below run the whole program on in-memory capabilities.
+-- The program over the capabilities in `ports.vlt`: the MCP server (a step
+-- that reads one line and answers it, repeated on `Schedule::forever` while
+-- stdin is open), or one tool call from the command line.
 
-import id_effect::{Effect, Need, Never, need}
+import id_effect::{Effect, Need, Never, Schedule, need, succeed}
+import serde_json::Value
 
-import crate::cli::{Command, USAGE, greeting, parse_args}
-import crate::ports::{AppEnv, Exit, Stderr, Stdout}
+import crate::cli::{Asked, Command, USAGE, parse_args}
+import crate::mcp::respond
+import crate::ports::{AppEnv, Console}
+import crate::tools::{Reply, call}
 
 pub const VERSION : &str = env! \-> "CARGO_PKG_VERSION"
 
--- What to print on stdout and stderr, and the exit status: 0, or 2 for a bad
--- command line.
-@derive Debug Clone PartialEq Eq
-pub data Outcome
-  pub output String
-  pub error  String
-  pub code   u8
-
-done : String -> Outcome
-done output = Outcome {
-  output,
-  error = String::new (),
-  code = 0,
-}
-
-answer : Command -> Outcome
-answer command =
-  | command is Command::Greet name = done $ greeting (&name)
-  | command is Command::Help       = done "{USAGE}\n"
-  | command is Command::Version    = done "vedit {VERSION}\n"
-
--- The arguments (the program's name left out) to what the program does.
-pub outcome : &[String] -> Outcome
-outcome args =
-  parsed = parse_args args
-  | parsed is Ok command = answer command
-  | parsed is Err why    = Outcome {
-    output = String::new (),
-    error = "vedit: {why}\n{USAGE}\n",
-    code = 2,
-  }
-
 say : String -> Effect () Never AppEnv
 say text =
-  out : Need Stdout = need ()
-  out.flat_map (move \o -> (o.inner.print text).any_env ())
+  c : Need Console = need ()
+  c.flat_map (move \c -> (c.inner.print text).any_env ())
 
 warn : String -> Effect () Never AppEnv
 warn text =
-  err : Need Stderr = need ()
-  err.flat_map (move \e -> (e.inner.print text).any_env ())
+  c : Need Console = need ()
+  c.flat_map (move \c -> (c.inner.warn text).any_env ())
 
 exit_with : u8 -> Effect () Never AppEnv
 exit_with code =
-  exit : Need Exit = need ()
-  exit.flat_map (move \x -> (x.inner.exit code).any_env ())
+  c : Need Console = need ()
+  c.flat_map (move \c -> (c.inner.exit code).any_env ())
 
--- Print, then set the status.
+next_line : Effect (Option String) Never AppEnv
+next_line =
+  c : Need Console = need ()
+  c.flat_map (move \c -> (c.inner.line ()).any_env ())
+
+all_input : Effect String Never AppEnv
+all_input =
+  c : Need Console = need ()
+  c.flat_map (move \c -> (c.inner.input ()).any_env ())
+
+-- Text ending in one newline.
+lined : String -> String
+lined text =
+  | text.ends_with '\n' = text
+  | _                   = "{text}\n"
+
+-- One step of the server: a line read and answered; false once stdin has ended.
+sent : Option String -> Effect bool Never AppEnv
+sent out =
+  | out is Some text = (say $ lined text).map (\_ -> true)
+  | _                = succeed true
+
+answered : Option String -> Effect bool Never AppEnv
+answered line =
+  | line is Some l = (respond l).flat_map sent
+  | _              = succeed false
+
+step : Effect bool Never AppEnv
+step = (next_line ()).flat_map answered
+
+pub serve : Effect u64 Never AppEnv
+serve = Effect::repeat (\-> step ()) ((Schedule::forever ()).while_input (\more -> *more))
+
+-- A tool's reply on the command line: stdout and 0, or stderr and 2.
+reported : Reply -> Effect () Never AppEnv
+reported r =
+  | r.error = (warn $ lined "vedit: {r.text}").flat_map (move \_ -> exit_with 2)
+  | _       = (say $ lined r.text).flat_map (move \_ -> exit_with 0)
+
+-- The arguments with stdin in the one it fills.
+filled : Asked -> String -> Value
+filled asked text =
+  mut args = asked.args
+  | &asked.stdin is Some key && args.is_object () = (args[key.as_str ()]) := Value::from text
+  args
+
+tool_call : Asked -> Effect () Never AppEnv
+tool_call asked =
+  tool = asked.tool.clone ()
+  | asked.stdin.is_some () = all_input ().flat_map (move \text -> (call tool (filled asked text)).flat_map reported)
+  | _                      = (call tool asked.args).flat_map reported
+
+-- What the arguments (the program's name left out) ask for, done.
 pub program : Vec String -> Effect () Never AppEnv
 program args =
-  o = outcome (&args)
-  code  = o.code
-  error = o.error
-  ((say o.output).flat_map (move \_ -> warn error)).flat_map (move \_ -> exit_with code)
-
--- In-memory capabilities: printers and an exit status that record what they
--- were given.
+  | parse_args (&args) is Ok (Command::Serve)   = serve ().flat_map (move \_ -> exit_with 0)
+  | parse_args (&args) is Ok (Command::Help)    = (say "{USAGE}\n").flat_map (move \_ -> exit_with 0)
+  | parse_args (&args) is Ok (Command::Version) = (say "vedit {VERSION}\n").flat_map (move \_ -> exit_with 0)
+  | parse_args (&args) is Ok (Command::Tool a) = tool_call a
+  | parse_args (&args) is Err why              = (warn "vedit: {why}\n{USAGE}\n").flat_map (move \_ -> exit_with 2)
 
 @cfg test
-import std::sync::{Arc, Mutex, PoisonError}
+import crate::memory::{World, printed, ran, with_stdin, world}
 
 @cfg test
-import id_effect::{Layer, run_test, sync}
+run : &World -> &str -> (String, String, Option u8)
+run w line =
+  ran w $ program $ (line.split_whitespace ().map (\s -> s.to_string ())).collect ()
+  printed w
 
-@cfg test
-import crate::ports::{Exiting, Printer, env}
+test "help, version and a bad command line"
+  help = run (&world (&[])) "--help"
+  assert! \-> help.0.starts_with "usage: vedit" && help.2 == Some 0 \-> "{help.0}"
+  v = run (&world (&[])) "--version"
+  assert_eq! \-> v.0 \-> format! \-> "vedit {VERSION}\n"
+  bad = run (&world (&[])) "frob"
+  assert! \-> bad.1.starts_with "vedit: vedit has no command frob" && bad.2 == Some 2 \-> "{bad.1}"
 
-@cfg test
-data Recorder
-  text (Arc (Mutex String))
+test "a tool from the command line: stdout and 0, or stderr and 2"
+  w = world (&[("a.txt", "one\ntwo\n")])
+  r = run (&w) "read a.txt --lines 2"
+  assert! \-> r.0.contains "|two\n" && r.2 == Some 0 \-> "{r.0}"
+  no = run (&world (&[])) "read .env"
+  assert! \-> no.1.starts_with "vedit: refused by vctx policy" && no.2 == Some 2 \-> "{no.1}"
 
-@cfg test
-instance Printer Recorder
-  print : &Self -> String -> Effect () Never
-  print it text =
-    kept = Arc::clone $ &it.text
-    sync $ move \-> (kept.lock ().unwrap_or_else PoisonError::into_inner).push_str (&text)
+test "stdin fills the text of write and the ops of edit"
+  w = with_stdin (world (&[])) (&[]) "hello\n"
+  r = run (&w) "write b.txt"
+  assert! \-> r.0.starts_with "created b.txt: 1 lines" \-> "{r.0}"
+  assert_eq! \-> crate::memory::file (&w) "b.txt" \-> Some ("hello\n".to_string ())
+  ops = "[{{\"op\":\"replace\",\"from\":\"{crate::anchor::anchor_of 1 "hello"}\",\"text\":\"bye\"}}]"
+  e = with_stdin (w.clone ()) (&[]) (&ops)
+  er = run (&e) "edit b.txt"
+  assert! \-> er.0.contains (&crate::anchor::anchor_of 1 "bye") \-> "{er.0} {er.1}"
+  assert_eq! \-> crate::memory::file (&w) "b.txt" \-> Some ("bye\n".to_string ())
 
-@cfg test
-data StatusRecorder
-  code (Arc (Mutex (Option u8)))
-
-@cfg test
-instance Exiting StatusRecorder
-  exit : &Self -> u8 -> Effect () Never
-  exit it code =
-    kept = Arc::clone $ &it.code
-    sync $ move \-> store (&kept) code
-
-@cfg test
-store : &Mutex (Option u8) -> u8 -> ()
-store cell code =
-  mut held = cell.lock ().unwrap_or_else PoisonError::into_inner
-  *held := Some code
-  ()
-
--- What a run printed and the status it set.
-@derive Debug Clone PartialEq Eq
-@cfg test
-data Ran
-  out  String
-  err  String
-  code (Option u8)
-
-@cfg test
-ran : &[&str] -> Ran
-ran args =
-  out  = Arc::new $ Mutex::new $ String::new ()
-  err  = Arc::new $ Mutex::new $ String::new ()
-  code = Arc::new $ Mutex::new None
-  printed = Stdout {
-    inner = Arc::new (Recorder {
-      text = Arc::clone $ &out,
-    }),
-  }
-  warned = Stderr {
-    inner = Arc::new (Recorder {
-      text = Arc::clone $ &err,
-    }),
-  }
-  status = Exit {
-    inner = Arc::new (StatusRecorder {
-      code = Arc::clone $ &code,
-    }),
-  }
-  layer = Layer::succeed $ env printed warned status
-  _exit = run_test $ (program ((args.iter ().map (\a -> a.to_string ())).collect ())).provide_layer layer
-  Ran {
-    out = (out.lock ().unwrap_or_else PoisonError::into_inner).clone (),
-    err = (err.lock ().unwrap_or_else PoisonError::into_inner).clone (),
-    code = *(code.lock ().unwrap_or_else PoisonError::into_inner),
-  }
-
-test "a greeting on stdout, exit 0"
-  r = ran (&["ada"])
-  assert_eq! \-> r.out \-> "hello, ada\n"
-  assert_eq! \-> r.err \-> ""
-  assert_eq! \-> r.code \-> Some 0
-
-test "help and version print and exit 0"
-  help = ran (&["--help"])
-  assert! \-> help.out.starts_with "usage: vedit" \-> "{help.out}"
-  assert_eq! \-> help.code \-> Some 0
-  version = ran (&["--version"])
-  assert_eq! \-> version.out \-> format! \-> "vedit {VERSION}\n"
-
-test "a bad command line exits 2 with the usage on stderr"
-  r = ran (&["--loud"])
-  assert_eq! \-> r.out \-> ""
-  assert! \-> r.err.starts_with "vedit: no option named --loud\nusage:" \-> "{r.err}"
-  assert_eq! \-> r.code \-> Some 2
+test "the server answers line by line until stdin ends"
+  w = with_stdin (world (&[("a.txt", "x\n")])) (&["{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}}", "", "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}}", "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":\"read\",\"arguments\":{{\"path\":\"a.txt\"}}}}}}"]) ""
+  r = run (&w) "mcp"
+  lines = (r.0.lines ()).collect () : Vec (&str)
+  assert_eq! \-> lines.len () \-> 2
+  assert! \-> lines[0].contains "\"id\":1" && lines[1].contains "a.txt 1 lines" \-> "{r.0}"
+  assert_eq! \-> r.2 \-> Some 0

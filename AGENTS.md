@@ -9,12 +9,14 @@ binary `vedit`) and a flake (package, overlay, checks). It is part of a set of
 
 | Path | What |
 |------|------|
-| `src/cli.vlt` | Pure: the command line |
-| `src/ports.vlt` | The capabilities: every way the program touches the world |
-| `src/app.vlt` | The program over the capabilities, tested on in-memory ones |
+| `src/anchor.vlt`, `src/ops.vlt`, `src/span.vlt` | Pure: anchors and documents, edit ops, definition ranges |
+| `src/cli.vlt`, `src/mcp.vlt` | Pure: the command line, the MCP wire |
+| `src/ports.vlt` | The capabilities: files, the path policy, the terminal |
+| `src/tools.vlt`, `src/app.vlt` | read/edit/write/symbol and the program over the capabilities |
+| `src/memory.vlt` | In-memory capabilities, for the tests only |
 | `src/live.vlt` | The real capabilities and the entry point; the only file that touches the machine |
 | `src/lib.rs`, `src/main.rs`, `tests/suite.rs` | `include!`s of the generated Rust, and the entry point |
-| `tests/vlt` | Tests of the binary itself |
+| `tests/vlt` | Tests of the binary itself, and the token comparison (`tokens.vlt`) |
 | `coverage.toml` | `min = N`, the coverage gate's minimum; nothing else is allowed in it |
 | `nix/package.nix` | The package, from `Cargo.lock` alone (no generated Cargo.nix) |
 | `devenv.nix` | The development environment; `flake.nix` never imports it |
