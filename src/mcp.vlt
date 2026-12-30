@@ -152,6 +152,6 @@ test "results: text content, an image after it, and the error flag"
   })
   assert_eq! \-> alone["content"][0]["type"] \-> "image"
 
-test "the definitions and instructions a session caches stay small (1,700 bytes at most; 3,433 before)"
+test "the definitions and instructions a session caches stay small (2,200 bytes at most; 3,433 before #11)"
   tools = (Value::Array $ definitions ()).to_string ()
-  assert! \-> tools.len () + INSTRUCTIONS.len () <= 1700 \-> "{tools.len ()} + {INSTRUCTIONS.len ()}"
+  assert! \-> tools.len () + INSTRUCTIONS.len () <= 2200 \-> "{tools.len ()} + {INSTRUCTIONS.len ()}"

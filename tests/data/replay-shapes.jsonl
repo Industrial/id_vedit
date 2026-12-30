@@ -1,0 +1,96 @@
+{"ops":[{"op":"replace","from":30,"first":"line 30","text":"new 30"}]}
+{"ops":[{"replace":{"from":30,"first":"line 30","text":"new 30"}}]}
+{"ops":[{"op":"replace","from":30,"first":"line 30","text":"new 30","to":30}]}
+{"ops":[{"replace":{"from":"30","first":"line 30","text":"new 30"}}]}
+{"ops":[{"op":"replace","from":30,"first":"line 30","text":"new 30"}]}
+{"ops":[{"replace":{"from":30,"first":"line 30","text":"new 30"}}]}
+{"ops":[{"op":"replace","from":30,"first":"line 30","text":"new 30"}]}
+{"ops":[{"replace":{"from":30,"first":"line 30","text":"new 30"}}]}
+{"ops":[{"replace":{},"from":30,"first":"line 30","text":"new 30"}]}
+{"ops":[{"op":"replace","from":30,"first":"line 30","text":"new 30"}]}
+{"ops":[{"replace":{"from":30,"first":"line 30","text":"new 30"}}]}
+{"ops":[{"replace":{},"from":30,"first":"line 30","text":"new 30"}]}
+{"ops":[{"op":"replace","from":30,"first":"line 30","text":"new 30"}]}
+{"ops":[{"replace":{"from":30,"first":"line 30","text":"new 30"}}]}
+{"ops":[{"replace":{},"from":30,"first":"line 30","text":"new 30"}]}
+{"ops":[{"op":"replace","from":12,"to":13,"first":"line 12","last":"line 13","text":"new 12"},{"op":"insert_after","at":14,"after":"line 14","text":"new 14"},{"op":"delete","from":16,"to":18,"first":"line 16","last":"line 18"},{"op":"replace","from":20,"first":"line 20","text":"new 20"}]}
+{"ops":[{"replace":{"from":12,"to":13,"first":"line 12","last":"line 13","text":"new 12"}},{"insert_after":{"at":14,"after":"line 14","text":"new 14"}},{"delete":{"from":16,"to":18,"first":"line 16","last":"line 18"}},{"replace":{"from":20,"first":"line 20","text":"new 20"}}]}
+{"ops":[{"op":"replace","from":12,"to":13,"first":"line 12","last":"line 13","text":"new 12"},{"op":"insert_after","from":14,"at":14,"after":"line 14","text":"new 14"},{"op":"delete","from":16,"to":18,"first":"line 16","last":"line 18"},{"op":"replace","from":20,"first":"line 20","text":"new 20"}]}
+{"ops":[{"op":"replace","from":12,"to":13,"first":"line 12","last":"line 13","text":"new 12"}]}
+{"ops":[{"replace":{"from":"12","to":"13","first":"line 12","last":"line 13","text":"new 12"}}]}
+{"ops":[{"op":"replace","from":12,"first":"line 12","text":"new 12"},{"op":"replace","from":13,"first":"line 13","text":"new 13"},{"op":"insert_after","at":14,"after":"line 14","text":"new 14"},{"op":"delete","from":16,"to":18,"first":"line 16","last":"line 18"},{"op":"replace","from":20,"first":"line 20","text":"new 20"}]}
+{"ops":[{"replace":{"from":12,"first":"line 12","text":"new 12"}},{"replace":{"from":13,"first":"line 13","text":"new 13"}},{"insert_after":{"at":14,"after":"line 14","text":"new 14"}},{"delete":{"from":16,"to":18,"first":"line 16","last":"line 18"}},{"replace":{"from":20,"first":"line 20","text":"new 20"}}]}
+{"ops":[{"op":"replace","from":12,"first":"line 12","text":"new 12"},{"op":"replace","from":13,"first":"line 13","text":"new 13"},{"op":"insert_after","at":14,"after":"line 14","text":"new 14"},{"op":"delete","from":16,"to":18,"first":"line 16","last":"line 18"},{"op":"replace","from":20,"first":"line 20","text":"new 20"}]}
+{"ops":[{"op":"replace","from":12,"to":13,"first":"line 12","last":"line 13","text":"new 12"},{"op":"insert_after","at":14,"after":"line 14","text":"new 14"},{"op":"delete","from":16,"to":18,"first":"line 16","last":"line 18"},{"op":"replace","from":20,"first":"line 20","text":"new 20"}]}
+{"ops":[{"op":"replace","from":12,"to":13,"first":"line 12","last":"line 13","text":"new 12"}]}
+{"ops":[{"replace":12,"first":"line 12","text":"new 12"}]}
+{"ops":[{"op":"replace","from":12,"first":"line 12","text":"new 12"},{"op":"replace","from":13,"first":"line 13","text":"new 13"},{"op":"insert_after","at":14,"after":"line 14","text":"new 14"},{"op":"delete","from":16,"to":18,"first":"line 16","last":"line 18"},{"op":"replace","from":20,"first":"line 20","text":"new 20"}]}
+{"ops":[{"replace":{"from":12,"first":"line 12","text":"new 12"}},{"replace":{"from":13,"first":"line 13","text":"new 13"}},{"insert_after":{"at":14,"after":"line 14","text":"new 14"}},{"delete":{"from":16,"to":18,"first":"line 16","last":"line 18"}},{"replace":{"from":20,"first":"line 20","text":"new 20"}}]}
+{"ops":[{"op":"replace","from":12,"first":"line 12","text":"new 12"},{"op":"replace","from":13,"first":"line 13","text":"new 13"},{"op":"insert_after","at":14,"after":"line 14","text":"new 14"},{"op":"delete","from":16,"to":18,"first":"line 16","last":"line 18"},{"op":"replace","from":20,"first":"line 20","text":"new 20"}]}
+{"ops":[{"op":"replace","from":12,"first":"line 12","text":"new 12"},{"op":"replace","from":13,"first":"line 13","text":"new 13"},{"op":"insert_after","at":14,"after":"line 14","text":"new 14"},{"op":"delete","from":16,"to":18,"first":"line 16","last":"line 18"},{"op":"replace","from":20,"first":"line 20","text":"new 20"}]}
+{"ops":[{"replace":{"from":12,"first":"line 12","text":"new 12"}},{"replace":{"from":13,"first":"line 13","text":"new 13"}},{"insert_after":{"at":14,"after":"line 14","text":"new 14"}},{"delete":{"from":16,"to":18,"first":"line 16","last":"line 18"}},{"replace":{"from":20,"first":"line 20","text":"new 20"}}]}
+{"ops":[{"op":"replace","from":12,"first":"line 12","text":"new 12"},{"op":"replace","from":13,"first":"line 13","text":"new 13"},{"op":"insert_after","at":14,"after":"line 14","text":"new 14"},{"op":"delete","from":16,"to":18,"first":"line 16","last":"line 18"},{"op":"replace","from":20,"first":"line 20","text":"new 20"}]}
+{"ops":[{"op":"replace","from":12,"first":"line 12","text":"new 12"}]}
+{"ops":[{"op":"replace","from":12,"first":"line 12","text":"new 12"},{"op":"replace","from":13,"first":"line 13","text":"new 13"},{"op":"insert_after","at":14,"after":"line 14","text":"new 14"},{"op":"delete","from":16,"to":18,"first":"line 16","last":"line 18"},{"op":"replace","from":20,"first":"line 20","text":"new 20"}]}
+{"ops":[{"replace":{"from":12,"first":"line 12","text":"new 12"}},{"replace":{"from":13,"first":"line 13","text":"new 13"}},{"insert_after":{"at":14,"after":"line 14","text":"new 14"}},{"delete":{"from":16,"to":18,"first":"line 16","last":"line 18"}},{"replace":{"from":20,"first":"line 20","text":"new 20"}}]}
+{"ops":[{"op":"replace","from":12,"first":"line 12","text":"new 12"},{"op":"replace","from":13,"first":"line 13","text":"new 13"},{"op":"insert_after","at":14,"after":"line 14","text":"new 14"},{"op":"delete","from":16,"to":18,"first":"line 16","last":"line 18"},{"op":"replace","from":20,"first":"line 20","text":"new 20"}]}
+{"ops":[{"op":"replace","from":13,"first":"line 13","text":"new 13"}]}
+{"ops":[{"replace":{"from":13,"first":"line 13","text":"new 13"}}]}
+{"ops":[{"op":"replace","from":13,"first":"line 13","text":"new 13"}]}
+{"ops":[{"replace":{"from":13,"first":"line 13","text":"new 13"}}]}
+{"ops":[{"op":"replace","from":13,"first":"line 13","text":"new 13"}]}
+{"ops":[{"replace":{"from":13,"first":"line 13","text":"new 13"}}]}
+{"ops":[{"op":"replace","from":13,"first":"line 13","text":"new 13","to":13}]}
+{"ops":[{"op":"replace","from":13,"first":"line 13","text":"new 13"}]}
+{"ops":[{"replace":{"from":13,"first":"line 13","text":"new 13"}}]}
+{"ops":[{"op":"replace","from":13,"first":"line 13","text":"new 13"}]}
+{"ops":[{"replace":{"from":13,"first":"line 13","text":"new 13"}}]}
+{"ops":[{"op":"replace","from":16,"first":"line 16","text":"new 16"},{"op":"replace","from":17,"first":"line 17","text":"new 17"},{"op":"replace","from":24,"first":"line 24","text":"new 24"},{"op":"replace","from":26,"first":"line 26","text":"new 26"},{"op":"replace","from":29,"first":"line 29","text":"new 29"},{"op":"replace","from":278,"first":"line 278","text":"new 278"}]}
+{"ops":[{"replace":{"from":16,"first":"line 16","text":"new 16"}},{"replace":{"from":17,"first":"line 17","text":"new 17"}},{"replace":{"from":24,"first":"line 24","text":"new 24"}},{"replace":{"from":26,"first":"line 26","text":"new 26"}},{"replace":{"from":29,"first":"line 29","text":"new 29"}},{"replace":{"from":278,"first":"line 278","text":"new 278"}}]}
+{"ops":[{"replace":{"from":16,"first":"line 16","text":"new 16"},"op":"replace","from":16,"first":"line 16","text":"new 16"}]}
+{"ops":[{"op":"replace","from":16,"first":"line 16","text":"new 16"},{"op":"replace","from":17,"first":"line 17","text":"new 17"},{"op":"replace","from":24,"first":"line 24","text":"new 24"},{"op":"replace","from":26,"first":"line 26","text":"new 26"},{"op":"replace","from":29,"first":"line 29","text":"new 29"},{"op":"replace","from":278,"first":"line 278","text":"new 278"}]}
+{"ops":[{"replace":{"from":16,"first":"line 16","text":"new 16"}},{"replace":{"from":17,"first":"line 17","text":"new 17"}},{"replace":{"from":24,"first":"line 24","text":"new 24"}},{"replace":{"from":26,"first":"line 26","text":"new 26"}},{"replace":{"from":29,"first":"line 29","text":"new 29"}},{"replace":{"from":278,"first":"line 278","text":"new 278"}}]}
+{"ops":[{"replace":1,"from":16,"first":"line 16","text":"new 16"}]}
+{"ops":[{"type":"replace","from":16,"first":"line 16","text":"new 16"},{"type":"replace","from":17,"first":"line 17","text":"new 17"},{"type":"replace","from":24,"first":"line 24","text":"new 24"},{"type":"replace","from":26,"first":"line 26","text":"new 26"},{"type":"replace","from":29,"first":"line 29","text":"new 29"},{"type":"replace","from":278,"first":"line 278","text":"new 278"}]}
+{"ops":[{"op":"replace","from":16,"first":"line 16","text":"new 16"},{"op":"replace","from":17,"first":"line 17","text":"new 17"},{"op":"replace","from":24,"first":"line 24","text":"new 24"},{"op":"replace","from":26,"first":"line 26","text":"new 26"},{"op":"replace","from":29,"first":"line 29","text":"new 29"},{"op":"replace","from":278,"first":"line 278","text":"new 278"}]}
+{"ops":[{"op":"replace","from":16,"first":"line 16","text":"new 16"},{"op":"replace","from":17,"first":"line 17","text":"new 17"},{"op":"replace","from":24,"first":"line 24","text":"new 24"},{"op":"replace","from":26,"first":"line 26","text":"new 26"},{"op":"replace","from":29,"first":"line 29","text":"new 29"},{"op":"replace","from":278,"first":"line 278","text":"new 278"}]}
+{"ops":[{"replace":{"from":16,"first":"line 16","text":"new 16"}},{"replace":{"from":17,"first":"line 17","text":"new 17"}},{"replace":{"from":24,"first":"line 24","text":"new 24"}},{"replace":{"from":26,"first":"line 26","text":"new 26"}},{"replace":{"from":29,"first":"line 29","text":"new 29"}},{"replace":{"from":278,"first":"line 278","text":"new 278"}}]}
+{"ops":[{"replace":{"from":16,"first":"line 16","text":"new 16"},"op":"replace","from":16,"first":"line 16","text":"new 16"}]}
+{"ops":[{"op":"replace","from":16,"first":"line 16","text":"new 16"},{"op":"replace","from":17,"first":"line 17","text":"new 17"},{"op":"replace","from":24,"first":"line 24","text":"new 24"},{"op":"replace","from":26,"first":"line 26","text":"new 26"},{"op":"replace","from":29,"first":"line 29","text":"new 29"},{"op":"replace","from":278,"first":"line 278","text":"new 278"}]}
+{"ops":[{"replace":{"from":16,"first":"line 16","text":"new 16"}},{"replace":{"from":17,"first":"line 17","text":"new 17"}},{"replace":{"from":24,"first":"line 24","text":"new 24"}},{"replace":{"from":26,"first":"line 26","text":"new 26"}},{"replace":{"from":29,"first":"line 29","text":"new 29"}},{"replace":{"from":278,"first":"line 278","text":"new 278"}}]}
+{"ops":[{"op":"replace","from":16,"first":"line 16","text":"new 16"},{"op":"replace","from":17,"first":"line 17","text":"new 17"},{"op":"replace","from":24,"first":"line 24","text":"new 24"},{"op":"replace","from":26,"first":"line 26","text":"new 26"},{"op":"replace","from":29,"first":"line 29","text":"new 29"},{"op":"replace","from":278,"first":"line 278","text":"new 278"}]}
+{"ops":[{"op":"replace","from":16,"first":"line 16","text":"new 16"},{"op":"replace","from":17,"first":"line 17","text":"new 17"},{"op":"replace","from":24,"first":"line 24","text":"new 24"},{"op":"replace","from":26,"first":"line 26","text":"new 26"},{"op":"replace","from":29,"first":"line 29","text":"new 29"},{"op":"replace","from":278,"first":"line 278","text":"new 278"}]}
+{"ops":[{"replace":{"from":16,"first":"line 16","text":"new 16"}},{"replace":{"from":17,"first":"line 17","text":"new 17"}},{"replace":{"from":24,"first":"line 24","text":"new 24"}},{"replace":{"from":26,"first":"line 26","text":"new 26"}},{"replace":{"from":29,"first":"line 29","text":"new 29"}},{"replace":{"from":278,"first":"line 278","text":"new 278"}}]}
+{"ops":[{"op":"replace","from":16,"first":"line 16","text":"new 16"},{"op":"replace","from":17,"first":"line 17","text":"new 17"},{"op":"replace","from":24,"first":"line 24","text":"new 24"},{"op":"replace","from":26,"first":"line 26","text":"new 26"},{"op":"replace","from":29,"first":"line 29","text":"new 29"},{"op":"replace","from":278,"first":"line 278","text":"new 278"}]}
+{"ops":[{"op":"replace","from":16,"to":17,"first":"line 16","last":"line 17","text":"new 16"},{"op":"replace","from":24,"first":"line 24","text":"new 24"},{"op":"replace","from":26,"first":"line 26","text":"new 26"},{"op":"replace","from":29,"first":"line 29","text":"new 29"},{"op":"replace","from":278,"first":"line 278","text":"new 278"}]}
+{"ops":[{"replace":{"from":16,"to":17,"first":"line 16","last":"line 17","text":"new 16"}}]}
+{"ops":[{"op":"replace","from":32,"first":"line 32","text":"new 32"}]}
+{"ops":[{"replace":{"from":32,"first":"line 32","text":"new 32"}}]}
+{"ops":[{"replace":true,"from":32,"first":"line 32","text":"new 32"}]}
+{"ops":[{"op":"replace","from":32,"first":"line 32","text":"new 32"}]}
+{"ops":[{"op":"replace","from":32,"first":"line 32","text":"new 32"}]}
+{"ops":[{"replace":{"from":32,"first":"line 32","text":"new 32"}}]}
+{"ops":[{"replace":{"from":32,"first":"line 32","text":"new 32"},"op":"replace","from":32,"first":"line 32","text":"new 32"}]}
+{"ops":[{"op":"replace","from":32,"first":"line 32","text":"new 32"}]}
+{"ops":[{"replace":{"from":32,"first":"line 32","text":"new 32"}}]}
+{"ops":[{"op":"replace","from":32,"first":"line 32","text":"new 32"}]}
+{"ops":[{"op":"replace","from":32,"first":"line 32","text":"new 32"}]}
+{"ops":[{"replace":{"from":32,"first":"line 32","text":"new 32"}}]}
+{"ops":[{"replace":true,"from":32,"first":"line 32","text":"new 32"}]}
+{"ops":[{"op":"replace","from":32,"first":"line 32","text":"new 32"}]}
+{"ops":[{"replace":{"from":32,"first":"line 32","text":"new 32"}}]}
+{"ops":[{"replace":true,"from":32,"first":"line 32","text":"new 32"}]}
+{"ops":[{"op":"replace","from":24,"first":"line 24","text":"new 24"},{"op":"replace","from":278,"first":"line 278","text":"new 278"}]}
+{"ops":[{"replace":{"from":24,"first":"line 24","text":"new 24"}},{"replace":{"from":278,"first":"line 278","text":"new 278"}}]}
+{"ops":[{"replace":{"from":24,"first":"line 24","text":"new 24"},"op":"replace","from":24,"first":"line 24","text":"new 24"},{"op":"replace","from":278,"first":"line 278","text":"new 278"}]}
+{"ops":[{"op":"replace","from":24,"first":"line 24","text":"new 24"},{"op":"replace","from":278,"first":"line 278","text":"new 278"}]}
+{"ops":[{"replace":{"from":24,"first":"line 24","text":"new 24"}},{"replace":{"from":278,"first":"line 278","text":"new 278"}}]}
+{"ops":[{"op":"replace","from":24,"first":"line 24","text":"new 24"},{"op":"replace","from":278,"first":"line 278","text":"new 278"}]}
+{"ops":[{"replace":{"from":24,"first":"line 24","text":"new 24"}},{"replace":{"from":278,"first":"line 278","text":"new 278"}}]}
+{"ops":[{"op":"replace","from":24,"first":"line 24","text":"new 24"},{"op":"replace","from":278,"first":"line 278","text":"new 278"}]}
+{"ops":[{"op":"replace","from":24,"first":"line 24","text":"new 24"},{"op":"replace","from":278,"first":"line 278","text":"new 278"}]}
+{"ops":[{"replace":{"from":24,"first":"line 24","text":"new 24"}},{"replace":{"from":278,"first":"line 278","text":"new 278"}}]}
+{"ops":[{"replace":{"from":24,"first":"line 24","text":"new 24"},"op":"replace","from":24,"first":"line 24","text":"new 24"}]}
+{"ops":[{"op":"replace","from":24,"first":"line 24","text":"new 24"},{"op":"replace","from":278,"first":"line 278","text":"new 278"}]}
+{"ops":[{"replace":{"from":24,"first":"line 24","text":"new 24"}},{"replace":{"from":278,"first":"line 278","text":"new 278"}}]}
+{"ops":[{"replace":{"from":24,"first":"line 24","text":"new 24"},"op":"replace","from":24,"first":"line 24","text":"new 24"}]}
