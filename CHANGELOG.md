@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.8 - 2026-12-31
+
+### Fixes and other changes
+
+- chore(deps): bump id_vcov to v0.2.1 (#25) (e97417f)
+
 ## 0.1.7 - 2026-12-31
 
 ### Fixes and other changes
